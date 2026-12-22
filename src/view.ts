@@ -62,6 +62,9 @@ export function viewOptions(): BasesAllOptions[] {
   ];
 }
 
+/** Numbers the views, for ids that must be unique in the page. */
+let viewCount = 0;
+
 interface NoteMeta { file: TFile; values: Record<string, FacetValue[]> }
 
 export class TagGraphView extends BasesView implements HoverParent {
@@ -78,6 +81,7 @@ export class TagGraphView extends BasesView implements HoverParent {
   private statusEl: HTMLElement;
   private searchEl: HTMLInputElement;
   private searchCount: HTMLElement;
+  private legendBtn: HTMLElement;
   private freezeBtn: HTMLElement;
   private panelBtn: HTMLElement;
   private panelEl: HTMLElement;
@@ -111,6 +115,9 @@ export class TagGraphView extends BasesView implements HoverParent {
   private infoOpen = false;
   /** Which group the details panel has lit on the graph (e.g. untagged notes), if any. */
   private spotKey: string | null = null;
+  private spotIds: string[] | null = null;
+  /** The graph was fitted beside an open panel, so it is fitted again once that closes. */
+  private madeRoom = false;
   /** Notes list in the details panel shows everything rather than the first few. */
   private infoAll = false;
   /** What the details panel showed last, so it animates only when that changes. */
@@ -138,14 +145,15 @@ export class TagGraphView extends BasesView implements HoverParent {
       open: (g, newTab) => this.openNode(g, newTab),
       context: (g, x, y) => this.contextMenu(g, x, y),
       dropVerdict: (a, b, key) => this.dropVerdict(a, b, key),
-      drop: (a, b, key) => { void this.drop(a, b, key); },
+      drop: (a, b, key) => this.drop(a, b, key),
       hover: (g, ev) => this.hover(g, ev),
       focusChanged: () => { this.infoAll = false; this.setSpot(null, null); this.renderLegend(); this.renderInfo(); },
     });
 
     this.legendEl = this.root.createDiv({ cls: 'tag-graph-legend' });
     // A row can be redrawn under the pointer and miss its own mouseleave.
-    this.legendEl.addEventListener('mouseleave', () => this.renderer.setPreview(null));
+    this.legendEl.addEventListener('mouseleave', () => { this.renderer.setPreview(null); this.restoreSpot(); });
+    this.legendEl.addEventListener('keydown', ev => this.legendKey(ev));
     this.tipEl = this.root.createDiv({ cls: 'tag-graph-tip' });
     this.emptyEl = this.root.createDiv({ cls: 'tag-graph-empty' });
     this.statusEl = this.root.createDiv({ cls: 'tag-graph-status' });
@@ -174,13 +182,19 @@ export class TagGraphView extends BasesView implements HoverParent {
     this.freezeBtn = this.button(bar, 'snowflake', t('ui.freeze'), () => this.setFrozen(!this.renderer.frozen));
     this.panelBtn = this.button(bar, 'settings', t('ui.settings'), () => this.setPanel(!this.panelOpen));
     this.toolbarLabels = [[legendBtn, 'ui.legend'], [this.infoBtn, 'ui.details'], [fitBtn, 'ui.fit'], [this.panelBtn, 'ui.settings']];
-    this.panelEl = side.createDiv({ cls: 'tag-graph-panel' });
+    // The two panels lie on top of each other, so one can fade in while the other fades out.
+    const drawer = side.createDiv({ cls: 'tag-graph-drawer' });
+    this.panelEl = drawer.createDiv({ cls: 'tag-graph-panel' });
     this.panelEl.addEventListener('keydown', ev => {
       if (ev.key === 'Escape') { ev.stopPropagation(); this.setPanel(false); this.panelBtn.focus(); }
     });
-    this.infoEl = side.createDiv({ cls: 'tag-graph-info' });
-    this.infoEl.addEventListener('mouseleave', () => this.renderer.setPreview(null));
+    this.infoEl = drawer.createDiv({ cls: 'tag-graph-info' });
+    this.infoEl.addEventListener('mouseleave', () => { this.renderer.setPreview(null); this.restoreSpot(); });
     this.renderer.canvas.addEventListener('keydown', ev => this.canvasKey(ev));
+    // Named after the status line. Not aria-label: Obsidian shows that as a tooltip over the whole graph.
+    this.statusEl.id = 'tag-graph-status-' + ++viewCount;
+    this.renderer.canvas.setAttrs({ role: 'application', 'aria-labelledby': this.statusEl.id });
+    this.legendBtn = legendBtn;
 
     this.registerEvent(this.plugin.app.workspace.on('css-change', () => { this.readTheme(); this.renderer.refresh(); }));
     const ro = new ResizeObserver(() => {
@@ -189,6 +203,7 @@ export class TagGraphView extends BasesView implements HoverParent {
       this.narrow = narrow;
       this.root.toggleClass('is-narrow', narrow);
       this.applyLegend();
+      this.updateInsets();
     });
     ro.observe(this.root);
     this.register(() => ro.disconnect());
@@ -214,7 +229,15 @@ export class TagGraphView extends BasesView implements HoverParent {
 
   private applyLegend(): void {
     this.root.toggleClass('is-legend-closed', !this.legendOpen());
+    this.legendBtn.setAttr('aria-pressed', String(this.legendOpen()));
     this.updateInsets();
+    this.renderer.refit();
+  }
+
+  /** Legend sections folded shut. Links start folded: they matter less often than values and colours. */
+  private legendFolded(): Set<string> {
+    const v = this.config.get('legendFolded');
+    return new Set(Array.isArray(v) ? v.map(String) : ['links']);
   }
 
   private num(key: string, def: number): number {
@@ -368,6 +391,8 @@ export class TagGraphView extends BasesView implements HoverParent {
     this.renderer.frozen = this.bool('frozen', false);
     this.updateFreezeButton();
     this.root.toggleClass('is-legend-closed', !this.legendOpen());
+    this.legendBtn.setAttr('aria-pressed', String(this.legendOpen()));
+    this.root.toggleClass('is-still', !this.plugin.settings.animate);
     this.renderLegend();
     this.renderEmpty(entries.length, facets.length);
     if (this.panelOpen && !this.sliding) this.renderPanel();
@@ -393,17 +418,26 @@ export class TagGraphView extends BasesView implements HoverParent {
 
   /** Tell the renderer which parts of the canvas the legend and toolbar cover. */
   private updateInsets(): void {
-    const r = this.root.getBoundingClientRect();
-    const legend = this.legendOpen() && !this.root.hasClass('is-empty') ? this.legendEl.getBoundingClientRect() : null;
-    const side = this.panelOpen ? this.panelEl : this.root.hasClass('has-info') ? this.infoEl : null;
-    const box = side ? side.getBoundingClientRect() : null;
-    this.renderer.insets = {
-      left: legend && legend.width ? legend.right - r.left + 8 : 0,
-      top: 52,
-      right: box && box.width && !this.narrow ? r.right - box.left + 8 : 0,
-      // On a narrow pane the details panel is a sheet along the bottom.
-      bottom: box && box.height && this.narrow && side === this.infoEl ? r.bottom - box.top + 8 : 28,
+    const root = this.root;
+    // Offsets, not client rects: a panel sliding in counts as where it will be.
+    const at = (el: HTMLElement) => {
+      let x = 0, y = 0;
+      for (let e: HTMLElement | null = el; e && e !== root; e = e.offsetParent as HTMLElement | null) { x += e.offsetLeft; y += e.offsetTop; }
+      return { x, y, w: el.offsetWidth, h: el.offsetHeight };
     };
+    const legend = this.legendOpen() && !root.hasClass('is-empty') ? at(this.legendEl) : null;
+    const side = this.panelOpen ? this.panelEl : root.hasClass('has-info') ? this.infoEl : null;
+    const box = side ? at(side) : null;
+    const insets = {
+      left: legend && legend.w ? legend.x + legend.w + 8 : 0,
+      top: 52,
+      right: box && box.w && !this.narrow ? root.clientWidth - box.x + 8 : 0,
+      // On a narrow pane the details panel is a sheet along the bottom.
+      bottom: box && box.h && this.narrow && side === this.infoEl ? root.clientHeight - box.y + 8 : 28,
+    };
+    this.renderer.insets = insets;
+    // The hint sits in the middle of what is left.
+    root.setCssProps({ '--tg-left': insets.left + 'px', '--tg-right': insets.right + 'px' });
   }
 
   /* ================================================================ graph settings */
@@ -430,11 +464,11 @@ export class TagGraphView extends BasesView implements HoverParent {
     this.panelOpen = open;
     this.root.toggleClass('is-panel-open', open);
     this.panelBtn.toggleClass('is-active', open);
+    this.panelBtn.setAttr('aria-pressed', String(open));
     if (open) {
       if (this.narrow && this.narrowLegend) { this.narrowLegend = false; this.applyLegend(); }
       this.renderPanel();
-    } else {
-      this.panelEl.empty();
+      this.panelEl.scrollTop = 0;
     }
     // The panel and the details share the right-hand column; the panel wins while open.
     this.renderInfo();
@@ -576,6 +610,7 @@ export class TagGraphView extends BasesView implements HoverParent {
     setIcon(this.freezeBtn, frozen ? 'play' : 'snowflake');
     this.freezeBtn.setAttr('aria-label', frozen ? t('ui.unfreeze') : t('ui.freeze'));
     this.freezeBtn.toggleClass('is-active', frozen);
+    this.freezeBtn.setAttr('aria-pressed', String(frozen));
   }
 
   private onSearch(): void {
@@ -675,10 +710,17 @@ export class TagGraphView extends BasesView implements HoverParent {
   }
 
   private canvasKey(ev: KeyboardEvent): void {
+    // By the key's place, so they work while a Korean or Chinese input method is on.
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && !ev.shiftKey && ev.code === 'KeyZ') {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void this.plugin.actions.undo();
+      return;
+    }
     if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (ev.key === '/') { ev.preventDefault(); this.searchEl.focus(); }
-    else if (ev.key === 'i') this.toggleInfo();
-    else if (ev.key === 'f') this.renderer.fit();
+    else if (ev.key === 'i' || (ev.code === 'KeyI' && !/^[a-z]$/i.test(ev.key))) this.toggleInfo();
+    else if (ev.key === 'f' || (ev.code === 'KeyF' && !/^[a-z]$/i.test(ev.key))) this.renderer.fit();
     else if (ev.key === '+' || ev.key === '=') this.renderer.zoomBy(1.25);
     else if (ev.key === '-') this.renderer.zoomBy(0.8);
     else if (ev.key.startsWith('Arrow')) { ev.preventDefault(); this.step(ev.key); }
@@ -737,19 +779,72 @@ export class TagGraphView extends BasesView implements HoverParent {
   /** Light a group of notes from the details panel; the same key again turns it off. */
   private setSpot(key: string | null, ids: string[] | null): void {
     this.spotKey = key;
-    this.renderer.setSpotlight(key ? ids : null);
+    this.spotIds = key ? ids : null;
+    this.renderer.setSpotlight(this.spotIds);
+  }
+
+  /** A row that lights its notes while pointed at is left: back to the group that was lit before, if any. */
+  private restoreSpot(): void {
+    this.renderer.setSpotlight(this.spotIds);
+  }
+
+  /** Point at a group of notes from a row: lit while the pointer or the keyboard is on it. */
+  private spotOnHover(row: HTMLElement, ids: string[]): void {
+    for (const type of ['mouseenter', 'focus'] as const) row.addEventListener(type, () => this.renderer.setSpotlight(ids));
+    for (const type of ['mouseleave', 'blur'] as const) row.addEventListener(type, () => this.restoreSpot());
+  }
+
+  /** Make something that is clicked reachable and pressable from the keyboard too. */
+  private pressable(el: HTMLElement): void {
+    el.setAttrs({ role: 'button', tabindex: '0' });
+    el.addEventListener('keydown', ev => {
+      if (ev.target !== el || (ev.key !== 'Enter' && ev.key !== ' ')) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      el.click();
+    });
+  }
+
+  /** Redraw a panel without losing the keyboard's place in it. `same`: it still shows the same thing. */
+  private keepPlace(el: HTMLElement, draw: () => boolean): void {
+    const stops = () => Array.from(el.querySelectorAll<HTMLElement>('[tabindex="0"], button, input'));
+    const active = el.ownerDocument.activeElement;
+    const at = active instanceof HTMLElement && el.contains(active) ? stops().indexOf(active) : -1;
+    const same = draw();
+    if (at < 0) return;
+    const now = stops();
+    now[same ? Math.min(at, now.length - 1) : 0]?.focus({ preventScroll: true });
+  }
+
+  /** The settings or the overview opened or closed beside a graph that was showing everything: show it all again in the room that is left. */
+  private roomForPanel(): void {
+    const info = this.root.hasClass('has-info');
+    const covers = this.panelOpen || (info && this.infoSubject === 'overview');
+    if (covers === this.madeRoom || (this.madeRoom && info)) return;
+    this.madeRoom = covers;
+    this.renderer.refit();
   }
 
   private renderInfo(): void {
+    this.keepPlace(this.infoEl, () => {
+      const before = this.infoSubject;
+      this.drawInfo();
+      return this.infoSubject === before;
+    });
+    this.roomForPanel();
+  }
+
+  private drawInfo(): void {
     const el = this.infoEl;
-    el.empty();
     const model = this.model;
     const focus = this.renderer.focus;
     const node = focus && model ? model.nodes.find(n => n.id === focus) || null : null;
     const show = !this.panelOpen && !!model && model.nodes.length > 0 && (!!node || this.infoOpen);
     this.root.toggleClass('has-info', show);
     this.infoBtn.toggleClass('is-active', show);
+    this.infoBtn.setAttr('aria-pressed', String(show));
     if (show) {
+      el.empty();
       // A new subject slides in and its bars grow; a refresh of the same one stays put.
       const subject = node ? node.id : 'overview';
       const body = el.createDiv({ cls: 'tag-graph-info-body' });
@@ -760,13 +855,17 @@ export class TagGraphView extends BasesView implements HoverParent {
       if (node && node.type === 'note') this.noteInfo(body, node);
       else if (node) this.hubInfo(body, node);
       else this.overviewInfo(body);
+      // Another subject starts from its top, not from wherever the last one was scrolled to.
+      if (fresh) el.scrollTop = 0;
       this.updateInsets();
       // The panel must not hide what it describes.
       if (fresh && node) this.renderer.ensureVisible(node.id);
       return;
     }
+    // Its contents stay while it fades out; it is drawn afresh when it opens.
     this.infoSubject = '';
     this.updateInsets();
+    this.renderer.releaseNudge();
   }
 
   /** The panel's header: a kind line with a swatch, the name, and a close button. */
@@ -833,8 +932,9 @@ export class TagGraphView extends BasesView implements HoverParent {
   private wireRow(row: HTMLElement, id: string, onClick?: (ev: MouseEvent) => void): void {
     if (!onClick && !this.drawn(id)) { row.addClass('is-static'); return; }
     row.addClass('is-link');
-    row.addEventListener('mouseenter', () => this.renderer.setPreview(id));
-    row.addEventListener('mouseleave', () => this.renderer.setPreview(null));
+    this.pressable(row);
+    for (const type of ['mouseenter', 'focus'] as const) row.addEventListener(type, () => this.renderer.setPreview(id));
+    for (const type of ['mouseleave', 'blur'] as const) row.addEventListener(type, () => this.renderer.setPreview(null));
     row.addEventListener('click', ev => { this.renderer.setPreview(null); if (onClick) onClick(ev); else this.focusNode(id); });
   }
 
@@ -902,8 +1002,7 @@ export class TagGraphView extends BasesView implements HoverParent {
         const ids = vi.notes.filter(n => n.folder === c.key).map(n => noteId(n.path));
         const row = this.barRow(sec, c.key || t('ui.root'), c.count, top, color);
         row.addClass('is-link');
-        row.addEventListener('mouseenter', () => this.renderer.setSpotlight(ids));
-        row.addEventListener('mouseleave', () => this.renderer.setSpotlight(null));
+        this.spotOnHover(row, ids);
       }
       if (vi.folders.length > 5) sec.createDiv({ cls: 'tag-graph-info-more', text: t('info.andMore', { n: vi.folders.length - 5 }) });
     }
@@ -935,6 +1034,7 @@ export class TagGraphView extends BasesView implements HoverParent {
       const label = mode === 'name' ? 'info.sortName' : mode === 'recent' ? 'info.sortRecent' : 'info.sortFolder';
       const b = sorter.createSpan({ cls: 'tag-graph-info-sort-item', text: t(label) });
       b.toggleClass('is-active', sort === mode);
+      this.pressable(b);
       b.addEventListener('click', () => {
         this.plugin.settings.infoSort = mode;
         void this.plugin.saveSettings();
@@ -963,6 +1063,7 @@ export class TagGraphView extends BasesView implements HoverParent {
         const head = list.createDiv({ cls: 'tag-graph-info-group' + (shut ? ' is-folded' : '') });
         head.setAttr('aria-label', t('info.foldTip'));
         head.setAttr('aria-expanded', String(!shut));
+        this.pressable(head);
         setIcon(head.createSpan({ cls: 'tag-graph-info-group-arrow' }), 'chevron-down');
         const top = grp.folder ? grp.folder.split('/')[0] : t('ui.root');
         const ci = this.colorIndex.get(top);
@@ -986,6 +1087,7 @@ export class TagGraphView extends BasesView implements HoverParent {
       }
       if (members.length > limit) {
         const more = sec.createDiv({ cls: 'tag-graph-info-more is-link', text: t('ui.more', { n: members.length - limit }) });
+        this.pressable(more);
         more.addEventListener('click', () => { this.infoAll = true; this.renderInfo(); });
       }
     }
@@ -1188,6 +1290,7 @@ export class TagGraphView extends BasesView implements HoverParent {
       faint: v('--text-faint', '#aaaaaa'),
       accent: v('--interactive-accent', '#7c5cff'),
       accentText: v('--text-on-accent', '#ffffff'),
+      link: v('--color-blue', '#086ddd'),
       font: v('--font-interface', 'sans-serif'),
     };
   }
@@ -1218,7 +1321,41 @@ export class TagGraphView extends BasesView implements HoverParent {
 
   /* ================================================================ legend */
 
+  /** Up and down go through the legend's rows. */
+  private legendKey(ev: KeyboardEvent): void {
+    if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp') return;
+    const rows = Array.from(this.legendEl.querySelectorAll<HTMLElement>('[role="button"]'));
+    const at = rows.indexOf(this.legendEl.ownerDocument.activeElement as HTMLElement);
+    if (at < 0) return;
+    ev.preventDefault();
+    rows[Math.max(0, Math.min(rows.length - 1, at + (ev.key === 'ArrowDown' ? 1 : -1)))].focus();
+  }
+
   private renderLegend(): void {
+    this.keepPlace(this.legendEl, () => { this.drawLegend(); return true; });
+  }
+
+  /** A section heading that folds. Returns the heading, and whether the section is open. */
+  private legendHead(sec: HTMLElement, id: string, title: string, swatch?: string): { head: HTMLElement; open: boolean } {
+    const open = !this.legendFolded().has(id);
+    const head = sec.createDiv({ cls: 'tag-graph-legend-head' });
+    this.pressable(head);
+    head.setAttr('aria-expanded', String(open));
+    sec.toggleClass('is-folded', !open);
+    if (swatch) head.createSpan({ cls: 'tag-graph-swatch is-hub' }).setCssProps({ '--fg-color': swatch });
+    head.createSpan({ cls: 'tag-graph-legend-title', text: title });
+    setIcon(head.createSpan({ cls: 'tag-graph-legend-chevron' }), 'chevron-down');
+    head.addEventListener('click', ev => {
+      if ((ev.target as HTMLElement).closest('.tag-graph-eye')) return;
+      const folded = this.legendFolded();
+      if (folded.has(id)) folded.delete(id); else folded.add(id);
+      this.config.set('legendFolded', [...folded]);
+      this.renderLegend();
+    });
+    return { head, open };
+  }
+
+  private drawLegend(): void {
     const el = this.legendEl;
     el.empty();
     const model = this.model;
@@ -1230,13 +1367,10 @@ export class TagGraphView extends BasesView implements HoverParent {
       const color = this.facetColor(lf.facet.id);
       const sec = el.createDiv({ cls: 'tag-graph-legend-section' });
       sec.toggleClass('is-hidden', lf.hidden);
-      const head = sec.createDiv({ cls: 'tag-graph-legend-head' });
-      const sw = head.createSpan({ cls: 'tag-graph-swatch is-hub' });
-      sw.setCssProps({ '--fg-color': color });
-      head.createSpan({ cls: 'tag-graph-legend-title', text: lf.facet.label });
+      const { head, open: unfolded } = this.legendHead(sec, 'facet:' + lf.facet.id, lf.facet.label, color);
       head.createSpan({ cls: 'tag-graph-legend-count', text: String(lf.values.filter(v => !v.belowMin).length) });
       this.eye(head, !lf.hidden, () => this.toggleHidden(lf.facet.id));
-      if (lf.hidden) continue;
+      if (lf.hidden || !unfolded) continue;
 
       const visible = lf.values.filter(v => !v.belowMin);
       const below = lf.values.length - visible.length;
@@ -1254,6 +1388,8 @@ export class TagGraphView extends BasesView implements HoverParent {
         row.createSpan({ cls: 'tag-graph-legend-label', text: v.label });
         row.createSpan({ cls: 'tag-graph-legend-count', text: String(v.count) });
         this.eye(row, !v.hidden, () => this.toggleHidden(v.hubKey));
+        this.pressable(row);
+        row.setAttr('aria-pressed', String(focus === target));
         row.addEventListener('click', ev => {
           if ((ev.target as HTMLElement).closest('.tag-graph-eye')) return;
           if (v.hidden) return;
@@ -1261,8 +1397,8 @@ export class TagGraphView extends BasesView implements HoverParent {
           else this.focusNode(target, false);
         });
         // Hovering a row previews its notes on the graph; double-clicking zooms to them.
-        row.addEventListener('mouseenter', () => { if (!v.hidden) this.renderer.setPreview(target); });
-        row.addEventListener('mouseleave', () => this.renderer.setPreview(null));
+        for (const type of ['mouseenter', 'focus'] as const) row.addEventListener(type, () => { if (!v.hidden) this.renderer.setPreview(target); });
+        for (const type of ['mouseleave', 'blur'] as const) row.addEventListener(type, () => this.renderer.setPreview(null));
         row.addEventListener('dblclick', ev => {
           if (v.hidden || (ev.target as HTMLElement).closest('.tag-graph-eye')) return;
           this.focusNode(target);
@@ -1270,6 +1406,7 @@ export class TagGraphView extends BasesView implements HoverParent {
       }
       if (visible.length > LEGEND_ROWS) {
         const more = sec.createDiv({ cls: 'tag-graph-legend-more', text: open ? t('ui.less') : t('ui.more', { n: visible.length - LEGEND_ROWS }) });
+        this.pressable(more);
         more.addEventListener('click', () => { if (open) this.expanded.delete(lf.facet.id); else this.expanded.add(lf.facet.id); this.renderLegend(); });
       }
       if (below > 0) sec.createDiv({ cls: 'tag-graph-legend-note', text: t('ui.belowMin', { n: below, min }) });
@@ -1280,8 +1417,8 @@ export class TagGraphView extends BasesView implements HoverParent {
     const present = LINK_KINDS.filter(k => model.linkCounts[k] > 0);
     if (present.length) {
       const sec = el.createDiv({ cls: 'tag-graph-legend-section' });
-      sec.createDiv({ cls: 'tag-graph-legend-head' }).createSpan({ cls: 'tag-graph-legend-title', text: t('ui.links') });
-      for (const k of present) {
+      const { open } = this.legendHead(sec, 'links', t('ui.links'));
+      for (const k of open ? present : []) {
         const row = sec.createDiv({ cls: 'tag-graph-legend-row' });
         row.toggleClass('is-hidden', !kinds.has(k));
         row.createSpan({ cls: 'tag-graph-line is-' + k });
@@ -1299,10 +1436,24 @@ export class TagGraphView extends BasesView implements HoverParent {
     /* colours */
     if (model.colorKeys.length) {
       const sec = el.createDiv({ cls: 'tag-graph-legend-section' });
-      sec.createDiv({ cls: 'tag-graph-legend-head' }).createSpan({ cls: 'tag-graph-legend-title', text: this.colorSource });
+      const { open } = this.legendHead(sec, 'colors', this.colorSource);
       const keys = model.colorKeys.slice(0, 12);
-      for (const c of keys) {
-        const row = sec.createDiv({ cls: 'tag-graph-legend-row is-static' });
+      for (const c of open ? keys : []) {
+        const row = sec.createDiv({ cls: 'tag-graph-legend-row' });
+        // Pointing at a colour lights its notes; a click keeps them lit.
+        const key = 'color:' + c.key;
+        const ids = model.nodes.filter(n => n.type === 'note' && n.colors.includes(c.key)).map(n => n.id);
+        this.pressable(row);
+        row.toggleClass('is-focused', this.spotKey === key);
+        row.setAttr('aria-pressed', String(this.spotKey === key));
+        this.spotOnHover(row, ids);
+        row.addEventListener('click', () => {
+          const on = this.spotKey !== key;
+          if (this.renderer.focus) this.renderer.setFocus(null);
+          this.setSpot(on ? key : null, on ? ids : null);
+          this.renderLegend();
+          this.renderInfo();
+        });
         const sw = row.createSpan({ cls: 'tag-graph-swatch is-note' });
         sw.setCssProps({ '--fg-color': paletteColor(this.colorIndex.get(c.key) ?? 0) });
         row.createSpan({ cls: 'tag-graph-legend-label', text: c.key });
@@ -1470,7 +1621,7 @@ export class TagGraphView extends BasesView implements HoverParent {
       const from = this.fileOf(a), to = this.fileOf(b);
       const linked = !!from && !!to && this.plugin.actions.isLinked(from, to, prop);
       if (!linkKey) return { text: t(linked ? 'drop.unlinkHold' : 'drop.linkHold', { keys: linkKeys(), prop }), ok: false };
-      return { text: t(linked ? 'drop.unlink' : 'drop.link', { prop }), ok: true };
+      return { text: t(linked ? 'drop.unlink' : 'drop.link', { prop }), ok: true, breaks: linked };
     }
     if (a.type !== 'note' && b.type !== 'note') {
       if (a.facet !== b.facet) return { text: t('drop.cannot'), ok: false };
@@ -1498,47 +1649,44 @@ export class TagGraphView extends BasesView implements HoverParent {
     return String(v ?? '').trim();
   }
 
-  private async drop(a: GNode, b: GNode, linkKey: boolean): Promise<void> {
+  private async drop(a: GNode, b: GNode, linkKey: boolean): Promise<boolean> {
     const actions = this.plugin.actions;
     if (a.type === 'note' && b.type !== 'note') {
       const file = this.fileOf(a);
       const f = this.spec(b.facet);
       const v = this.valueOfHub(b);
-      if (!file || !f || !v) return;
+      if (!file || !f || !v) return false;
       if (f.kind === 'folder') {
         if (this.plugin.settings.confirmMoves &&
-          !(await confirm(this.plugin, t('modal.move.title', { note: file.basename, folder: v.label }), t('modal.move.desc')))) return;
-        await actions.move(file, v.key);
-        return;
+          !(await confirm(this.plugin, t('modal.move.title', { note: file.basename, folder: v.label }), t('modal.move.desc')))) return false;
+        return actions.move(file, v.key);
       }
-      await actions.add(file, f, v);
-      return;
+      return actions.add(file, f, v);
     }
     if (a.type === 'note' && b.type === 'note') {
       const file = this.fileOf(a), target = this.fileOf(b);
-      if (!file || !target) return;
+      if (!file || !target) return false;
       const lf = this.linkFacetOfNote(target.path);
-      if (lf) { await actions.add(file, lf, { key: 'link:' + target.path, label: target.basename, notePath: target.path }); return; }
+      if (lf) return actions.add(file, lf, { key: 'link:' + target.path, label: target.basename, notePath: target.path });
       const prop = this.linkProperty();
       if (prop && linkKey) {
-        if (actions.isLinked(file, target, prop)) await actions.unlink(file, target, prop);
-        else await actions.link(file, target, prop);
+        return actions.isLinked(file, target, prop) ? actions.unlink(file, target, prop) : actions.link(file, target, prop);
       }
-      return;
+      return false;
     }
     if (a.type !== 'note' && b.type !== 'note') {
       const f = this.spec(a.facet);
       const from = this.valueOfHub(a), to = this.valueOfHub(b);
-      if (!f || !from || !to) return;
+      if (!f || !from || !to) return false;
       if (f.kind === 'folder') {
-        if (!this.plugin.settings.moveFolders || !('dest' in folderMoveDest(from.key, to.key))) return;
+        if (!this.plugin.settings.moveFolders || !('dest' in folderMoveDest(from.key, to.key))) return false;
         if (this.plugin.settings.confirmMoves &&
-          !(await confirm(this.plugin, t('modal.move.title', { note: from.label, folder: to.label }), t('modal.moveFolder.desc')))) return;
-        await actions.moveFolder(from.key, to.key);
-        return;
+          !(await confirm(this.plugin, t('modal.move.title', { note: from.label, folder: to.label }), t('modal.moveFolder.desc')))) return false;
+        return actions.moveFolder(from.key, to.key);
       }
-      await this.replaceValue(f, from, to, true);
+      return this.replaceValue(f, from, to, true);
     }
+    return false;
   }
 
   /** Files in this base that have the value. */
@@ -1548,17 +1696,17 @@ export class TagGraphView extends BasesView implements HoverParent {
     return out;
   }
 
-  private async replaceValue(f: FacetSpec, from: FacetValue, to: FacetValue, merge: boolean): Promise<void> {
+  private async replaceValue(f: FacetSpec, from: FacetValue, to: FacetValue, merge: boolean): Promise<boolean> {
     const files = this.filesWith(f.id, from.key);
-    if (!files.length) return;
+    if (!files.length) return false;
     const fromLabel = f.kind === 'tags' ? tagLabel(from.label) : from.label;
     const toLabel = f.kind === 'tags' ? tagLabel(to.label) : to.label;
     if (merge && files.length > 1 && this.plugin.settings.confirmBulk) {
       const ok = await confirm(this.plugin, t('modal.merge.title', { from: fromLabel, to: toLabel }),
         t('modal.merge.desc', { n: files.length, from: fromLabel, to: toLabel }));
-      if (!ok) return;
+      if (!ok) return false;
     }
-    await this.plugin.actions.replace(files, f, from.key, fromLabel, to, merge);
+    return this.plugin.actions.replace(files, f, from.key, fromLabel, to, merge);
   }
 
   /* ================================================================ menus */

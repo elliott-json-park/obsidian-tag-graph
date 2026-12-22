@@ -26,6 +26,11 @@
   touch-action: none;
 }
 
+/* Reached with the keyboard: the arrow keys walk the graph from here. */
+.tag-graph-canvas:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--background-modifier-border-focus);
+}
+
 .tag-graph-canvas.is-over-node {
   cursor: pointer;
 }
@@ -49,7 +54,45 @@
   pointer-events: none;
 }
 
-.tag-graph-side > * {
+.tag-graph-toolbar {
+  pointer-events: auto;
+}
+
+/* The settings and details panels share this space, one over the other. */
+.tag-graph-drawer {
+  position: relative;
+  flex: 1 1 auto;
+  align-self: stretch;
+  min-height: 0;
+}
+
+/* Panels leave the way they came, and can turn back half-way: transitions,
+   not keyframes. Hidden ones are out of reach of the pointer and the keyboard. */
+.tag-graph-panel,
+.tag-graph-info,
+.tag-graph-legend {
+  transition: opacity 180ms ease-out, transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s;
+}
+
+.tag-graph-panel,
+.tag-graph-info {
+  position: absolute;
+  top: 0;
+  right: 0;
+  max-height: 100%;
+  pointer-events: none;
+}
+
+.tag-graph:not(.is-panel-open) .tag-graph-panel,
+.tag-graph:not(.has-info) .tag-graph-info {
+  visibility: hidden;
+  opacity: 0;
+  transform: translateX(14px);
+  transition: opacity 140ms ease-in, transform 180ms ease-in, visibility 0s 180ms;
+}
+
+.tag-graph.is-panel-open .tag-graph-panel,
+.tag-graph.has-info .tag-graph-info {
   pointer-events: auto;
 }
 
@@ -93,10 +136,7 @@
 /* Laid out like the controls of Obsidian's own graph view. */
 
 .tag-graph-panel {
-  display: none;
-  flex: 0 1 auto;
   width: 240px;
-  min-height: 0;
   overflow-y: auto;
   padding: var(--size-4-1) 0;
   background: var(--background-primary);
@@ -104,10 +144,6 @@
   border-radius: var(--radius-m);
   box-shadow: var(--shadow-s);
   font-size: var(--font-ui-small);
-}
-
-.tag-graph.is-panel-open .tag-graph-panel {
-  display: block;
 }
 
 .tag-graph-panel-section + .tag-graph-panel-section {
@@ -211,7 +247,11 @@
 
 .tag-graph.is-legend-closed .tag-graph-legend,
 .tag-graph.is-empty .tag-graph-legend {
-  display: none;
+  visibility: hidden;
+  opacity: 0;
+  transform: translateX(-14px);
+  pointer-events: none;
+  transition: opacity 140ms ease-in, transform 180ms ease-in, visibility 0s 180ms;
 }
 
 .tag-graph-legend-section + .tag-graph-legend-section {
@@ -230,8 +270,39 @@
 }
 
 .tag-graph-legend-head {
+  margin: 0 var(--size-4-1);
+  padding-left: var(--size-4-2);
+  padding-right: var(--size-4-1);
+  border-radius: var(--radius-s);
   font-weight: var(--font-semibold);
   color: var(--text-normal);
+  cursor: pointer;
+}
+
+.tag-graph-legend-head:hover {
+  background: var(--background-modifier-hover);
+}
+
+.tag-graph-legend-chevron {
+  order: 9;
+  display: flex;
+  color: var(--text-faint);
+  transition: transform 160ms ease;
+}
+
+.tag-graph-legend-chevron svg {
+  width: 14px;
+  height: 14px;
+}
+
+.tag-graph-legend-section.is-folded .tag-graph-legend-chevron {
+  transform: rotate(-90deg);
+}
+
+/* What the keyboard is on, for everything in the panels that is pressed but is not a button. */
+.tag-graph [role="button"]:focus-visible {
+  outline: 2px solid var(--background-modifier-border-focus);
+  outline-offset: -2px;
 }
 
 .tag-graph-legend-section.is-hidden .tag-graph-legend-head {
@@ -249,10 +320,6 @@
 .tag-graph-legend-row:hover {
   background: var(--background-modifier-hover);
   color: var(--text-normal);
-}
-
-.tag-graph-legend-row.is-static {
-  cursor: default;
 }
 
 .tag-graph-legend-row.is-focused {
@@ -346,7 +413,7 @@
 
 .tag-graph-line.is-heading { border-top-style: dashed; }
 .tag-graph-line.is-block { border-top-style: dotted; }
-.tag-graph-line.is-property { border-top-color: var(--interactive-accent); }
+.tag-graph-line.is-property { border-top-color: var(--color-blue); }
 .tag-graph-line.is-embed { border-top-style: double; border-top-width: 3px; }
 
 /* ---------------------------------------------------------------- tooltip */
@@ -483,21 +550,13 @@
 /* Shares the right-hand column with the settings panel; only one shows at a time. */
 
 .tag-graph-info {
-  display: none;
-  flex: 0 1 auto;
   width: 288px;
-  min-height: 0;
   overflow-y: auto;
   background: var(--background-primary);
   border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m);
   box-shadow: var(--shadow-s);
   font-size: var(--font-ui-small);
-}
-
-.tag-graph.has-info .tag-graph-info {
-  display: block;
-  animation: tag-graph-slide 200ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
 .tag-graph-info-body {
@@ -939,11 +998,6 @@
 
 /* ---------------------------------------------------------------- motion */
 
-@keyframes tag-graph-slide {
-  from { opacity: 0; transform: translateX(12px); }
-  to { opacity: 1; transform: none; }
-}
-
 @keyframes tag-graph-rise {
   from { opacity: 0; transform: translateY(16px); }
   to { opacity: 1; transform: none; }
@@ -964,8 +1018,31 @@
   to { transform: scaleX(1); }
 }
 
+/* Less motion, asked for by the system or in the plugin's settings: fades only. */
+.tag-graph.is-still .tag-graph-panel,
+.tag-graph.is-still .tag-graph-info,
+.tag-graph.is-still .tag-graph-legend {
+  transform: none;
+}
+
+.tag-graph.is-still .tag-graph-info-body.is-enter,
+.tag-graph.is-still .tag-graph-info-body.is-enter .tag-graph-info-bar-fill,
+.tag-graph.is-still.has-results .tag-graph-results {
+  animation: none;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .tag-graph.has-info .tag-graph-info,
+  .tag-graph .tag-graph-side .tag-graph-panel,
+  .tag-graph .tag-graph-side .tag-graph-info,
+  .tag-graph.is-legend-closed .tag-graph-legend,
+  .tag-graph.is-empty .tag-graph-legend {
+    transform: none;
+  }
+
+  .tag-graph-legend-chevron {
+    transition: none;
+  }
+
   .tag-graph-info-body.is-enter,
   .tag-graph-info-body.is-enter .tag-graph-info-bar-fill,
   .tag-graph.has-results .tag-graph-results {
@@ -986,13 +1063,14 @@
 
 .tag-graph-hint {
   position: absolute;
-  left: 50%;
+  left: calc((100% + var(--tg-left, 0px) - var(--tg-right, 0px)) / 2);
   bottom: var(--size-4-2);
   transform: translateX(-50%);
   display: none;
   align-items: center;
   gap: var(--size-4-2);
-  max-width: calc(100% - 200px);
+  width: max-content;
+  max-width: calc(100% - var(--tg-left, 0px) - var(--tg-right, 0px) - 32px);
   padding: var(--size-2-2) var(--size-4-2) var(--size-2-2) var(--size-4-3);
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
@@ -1064,6 +1142,7 @@
 }
 
 .tag-graph.is-narrow .tag-graph-panel {
+  left: 0;
   width: auto;
 }
 
@@ -1094,13 +1173,15 @@
 }
 
 .tag-graph.is-narrow .tag-graph-info {
+  top: auto;
+  left: 0;
+  bottom: 0;
   width: auto;
-  max-height: 46%;
-  margin-top: auto;
+  max-height: 50%;
 }
 
-.tag-graph.is-narrow.has-info .tag-graph-info {
-  animation-name: tag-graph-rise;
+.tag-graph.is-narrow:not(.has-info) .tag-graph-info {
+  transform: translateY(24px);
 }
 
 .tag-graph.is-narrow.has-info .tag-graph-legend {

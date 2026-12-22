@@ -64,7 +64,8 @@ The same two things work from the keyboard on the node you clicked:
 note or folder* are commands with no hotkey of their own, so you can bind them
 to <kbd>Delete</kbd> (or anything else) in Settings → Hotkeys.
 
-Every edit shows a notice with **Undo**, and *Undo last edit* is a command too.
+Every edit shows a notice with **Undo**, and *Undo last edit* is a command too,
+as is <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> on the graph. It goes back up to 30 edits.
 Undo only goes ahead if the files are still exactly as the edit left them.
 
 ![Merging tags: #urgent is dragged onto #waiting and a badge says "Merge into #waiting"](docs/merge.png)
@@ -162,7 +163,7 @@ sidebar while you write. It does not need a base.
   <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>-hover for a page preview.
 - **Click** a tag to highlight its notes and open its details. **Double-click**
   it to zoom to them. The same works in the legend, and **hovering** a legend row
-  previews its notes on the graph.
+  previews its notes on the graph. Click a folder color to keep its notes lit.
 - **Search** lists matching values and notes as you type; <kbd>↑</kbd>/<kbd>↓</kbd>
   and <kbd>Enter</kbd> fly to one. <kbd>Enter</kbd> with nothing picked zooms to
   every match.
@@ -172,6 +173,7 @@ sidebar while you write. It does not need a base.
   the nodes around the pointer slow down instead of drifting off, and a target
   that will take the drop holds still and draws the carried node a little
   towards it. Let go in empty space while moving and the node carries on a bit.
+  Rest near an edge while dragging and the view scrolls.
 - **Scroll** to zoom, **drag the background** to pan. <kbd>Esc</kbd> cancels a
   drag and clears the highlight.
 - **Keys** on the graph: <kbd>/</kbd> search, <kbd>i</kbd> details,
@@ -252,7 +254,7 @@ Obsidian's language unless you choose one under **Language**.
 
 - Calculated values (formulas, and file properties other than tags and folder)
   are drawn but cannot be changed by dragging.
-- Undo covers the last edit only.
+- Undo covers the last 30 edits, until Obsidian is closed.
 - Built for bases of up to a few thousand notes. On 3,000 notes the first layout
   takes about a quarter of a second.
 
@@ -260,7 +262,7 @@ Obsidian's language unless you choose one under **Language**.
 
 **Tag Graph** 是一个 Bases 视图：标签、文件夹和属性成为图谱中的中心节点，带有同一个标签的笔记会聚在一起，即使它们之间没有任何链接。图谱也不是只读的：把笔记拖到标签上就能加上标签，把一个标签拖到另一个标签上就能合并。
 
-- **拖动即编辑**：给笔记加标签或设置属性，合并、重命名标签，把笔记移到文件夹。最近一次修改可以撤销。
+- **拖动即编辑**：给笔记加标签或设置属性，合并、重命名标签，把笔记移到文件夹。最近 30 次修改可以依次撤销。
 - **详情面板**：点击标签，查看有多少笔记在用它、用在哪些文件夹、常和哪些值一起出现，以及可能重复的标签。
 - **整理**：隐藏少用的标签，按文件夹拆分标签，区分笔记、标题、块、属性链接和嵌入。
 - **由 Bases 的筛选决定画什么**：只看一个项目、一个文件夹或一个查询。
@@ -294,7 +296,7 @@ npm test
 ```
 
 `npm test` type-checks, builds `main.js`, runs the unit tests in
-`scripts/test.mjs` (graph model and frontmatter edits) and checks the bundle for
+`scripts/test.mjs` (graph model, frontmatter edits and motion) and checks the bundle for
 network calls, `innerHTML`, `console.log` and manifest consistency.
 `npm run demo-vault -- <dir>` writes the sample vault used for the screenshots.
 

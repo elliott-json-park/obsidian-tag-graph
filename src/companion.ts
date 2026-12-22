@@ -73,7 +73,7 @@ export class TagCompanionView extends ItemView {
       open: (g, newTab) => this.openNode(g, newTab),
       context: () => undefined,
       dropVerdict: (a, b) => this.dropVerdict(a, b),
-      drop: (a, b) => { void this.drop(a, b); },
+      drop: (a, b) => this.drop(a, b),
       hover: () => undefined,
       focusChanged: () => undefined,
     });
@@ -225,6 +225,7 @@ export class TagCompanionView extends ItemView {
       faint: v('--text-faint', '#aaaaaa'),
       accent: v('--interactive-accent', '#7c5cff'),
       accentText: v('--text-on-accent', '#ffffff'),
+      link: v('--color-blue', '#086ddd'),
       font: v('--font-interface', 'sans-serif'),
     };
   }
@@ -249,10 +250,10 @@ export class TagCompanionView extends ItemView {
     return { text: t('drop.add', { value: label }), ok: true };
   }
 
-  private async drop(a: GNode, b: GNode): Promise<void> {
+  private async drop(a: GNode, b: GNode): Promise<boolean> {
     const file = this.fileAt(a.path);
-    if (!file || b.valueKey === undefined || !this.dropVerdict(a, b)?.ok) return;
-    await this.plugin.actions.add(file, this.tagSpec, { key: b.valueKey, label: b.label });
+    if (!file || b.valueKey === undefined || !this.dropVerdict(a, b)?.ok) return false;
+    return this.plugin.actions.add(file, this.tagSpec, { key: b.valueKey, label: b.label });
   }
 
   /* ================================================================ tidy */
