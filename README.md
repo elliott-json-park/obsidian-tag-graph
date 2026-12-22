@@ -11,7 +11,7 @@ read-only: drop a note on a tag to tag it, drop one tag on another to merge them
 
 [中文说明](#中文)
 
-![Tag Graph: 55 notes drawn around 18 tag hubs, coloured by top-level folder, with the legend listing tags, link kinds and folders and a status line counting notes, values and links](docs/hero.png)
+![Tag Graph: 55 notes drawn around 18 tag hubs, coloured by top-level folder, with a legend that lists tags and folders, link kinds folded away, and a status line counting notes, values and links](docs/hero.png)
 
 ![Dragging a task onto the "done" hub: its connections stay highlighted, a badge says "Set status to done", and on release the note is changed and an Undo notice appears](docs/drag.gif)
 
@@ -115,7 +115,7 @@ straight to the project note when that note is in the graph.
 
 ![Tasks drawn around their status (violet) and project (orange) hubs, coloured by priority](docs/board.png)
 
-![Tags split by folder: #reference has sub-hubs for Games, Reading and Recipes, and highlighting it lights every note behind them](docs/split.png)
+![Tags split by folder: #reference has sub-hubs for Games, Reading and Recipes, and highlighting it lights every note behind them, with its details in a panel on the right](docs/split.png)
 
 Notes are coloured by any property you choose, by the base's grouping, or — by
 default — by top-level folder, so where a note lives shows at a glance.
