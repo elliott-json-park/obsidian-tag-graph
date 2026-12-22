@@ -41,6 +41,7 @@ const F = await load('src/frontmatter.ts');
 const I = await load('src/insights.ts');
 const T = await load('src/tidy.ts');
 const L = await load('src/i18n.ts');
+const V = await load('src/motion.ts');
 
 /* ---------------------------------------------------------------- fixtures */
 
@@ -462,6 +463,64 @@ test('validTag', () => {
   assert.equal(F.validTag('1984'), false);
   assert.equal(F.validTag(''), false);
   assert.equal(F.validTag('a,b'), false);
+});
+
+/* ---------------------------------------------------------------- motion */
+
+test('spring: arrives without overshooting, and the same whatever the frame rate', () => {
+  const rate = V.springRate(380);
+  let s = { x: 0, v: 0 }, top = 0;
+  for (let i = 0; i < 60; i++) { s = V.stepSpring(s, 100, rate, 1000 / 60); top = Math.max(top, s.x); }
+  assert.ok(Math.abs(s.x - 100) < 0.01, 'ended at ' + s.x);
+  assert.ok(top <= 100, 'overshot to ' + top);
+  let fine = { x: 0, v: 0 };
+  for (let i = 0; i < 20; i++) fine = V.stepSpring(fine, 100, rate, 5);
+  const coarse = V.stepSpring({ x: 0, v: 0 }, 100, rate, 100);
+  assert.ok(Math.abs(fine.x - coarse.x) < 1e-6 && Math.abs(fine.v - coarse.v) < 1e-6);
+});
+
+test('spring: a new target on the way keeps the speed it had', () => {
+  const rate = V.springRate(380);
+  const s = V.stepSpring({ x: 0, v: 0 }, 100, rate, 80);
+  assert.ok(s.v > 0);
+  const next = V.stepSpring(s, -100, rate, 0.001);
+  assert.ok(Math.abs(next.v - s.v) < 0.001, 'speed jumped from ' + s.v + ' to ' + next.v);
+});
+
+test('trail: speed over the window, none after a pause or from a single point', () => {
+  const trail = [{ t: 0, x: 0, y: 0 }, { t: 100, x: 50, y: -20 }, { t: 120, x: 60, y: -24 }];
+  assert.deepEqual(V.trailSpeed(trail, 125), [0.5, -0.2]);
+  assert.deepEqual(V.trailSpeed(trail, 400), [0, 0]);
+  assert.deepEqual(V.trailSpeed(trail.slice(0, 1), 0), [0, 0]);
+  V.trimTrail(trail, 130, 40);
+  assert.deepEqual(trail.map(p => p.t), [100, 120]);
+});
+
+test('bringBack: only when almost none of the range is left on screen', () => {
+  assert.equal(V.bringBack(100, 400, 800, 90), 0);
+  assert.equal(V.bringBack(-500, 1200, 800, 90), 0);
+  assert.equal(V.bringBack(-400, -100, 800, 90), 190);
+  assert.equal(V.bringBack(900, 1200, 800, 90), -190);
+  // Smaller than what should be kept: half of it is enough.
+  assert.equal(V.bringBack(-40, 0, 800, 90), 20);
+});
+
+test('edgeSpeed: still in the middle, faster the nearer the edge, never above the limit', () => {
+  assert.equal(Math.abs(V.edgeSpeed(400, 800, 48, 1)), 0);
+  assert.ok(V.edgeSpeed(30, 800, 48, 1) > 0 && V.edgeSpeed(770, 800, 48, 1) < 0);
+  assert.ok(V.edgeSpeed(5, 800, 48, 1) > V.edgeSpeed(30, 800, 48, 1));
+  assert.equal(V.edgeSpeed(-200, 800, 48, 1), 1);
+  assert.equal(V.edgeSpeed(1000, 800, 48, 1), -1);
+});
+
+test('BoxIndex: finds overlaps across cells, touching is not overlapping, and an owner ignores its own', () => {
+  const ix = new V.BoxIndex(50);
+  ix.add([-120, 10, 130, 30], 'a');
+  assert.equal(ix.hits([100, 20, 200, 60]), true);
+  assert.equal(ix.hits([130, 10, 200, 30]), false);
+  assert.equal(ix.hits([-200, 0, -110, 12]), true);
+  assert.equal(ix.hits([100, 20, 200, 60], 'a'), false);
+  assert.equal(ix.hits([500, 500, 510, 510]), false);
 });
 
 rmSync(dir, { recursive: true, force: true });

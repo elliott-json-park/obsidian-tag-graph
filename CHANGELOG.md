@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.11.0
+
+- **Large graphs move smoothly.** With a few hundred notes or more the graph stuttered whenever it moved, mostly because of how its lines were painted. On the test computer 500 notes went from about 12 to 60 frames a second, and 2,000 notes from about 3 to 24. A graph behind another tab no longer uses the processor at all.
+- **A dropped note stays where you dropped it.** It used to spring back towards its old tags until the edit had gone through the vault. Now it waits beside its new tag, and the new link draws itself in. A merged tag goes into the one it was dropped on, and a removed link draws back.
+- **Undo goes back up to 30 edits,** not only the last one, and <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> works on the graph. The link in a notice undoes the edit that notice was about, even if you have made others since.
+- **The view keeps its momentum and its place.** Let go while panning and it glides to a stop, without ever losing the graph. A graph that shows everything goes on doing so when the pane, the legend or a panel changes size, in the sidebar too. When the details panel closes, the view returns to where it was. While you drag, resting the pointer near an edge scrolls the view.
+- **Calmer highlights.** Crossing the graph with the pointer no longer makes it flash: the rest dims once the pointer rests on a node. Pressing a node shows at once.
+- **Names that can be read.** Names keep off other nodes, pick another side when there is no room below, stay inside the pane and fade instead of popping in and out. The counts in the hubs are in the text color.
+- **Colors that mean one thing.** Links written in a property are blue instead of the accent color that tags have too, and the purple among the folder colors comes later in the order. Some folders change color because of this.
+- **A legend you can fold.** Each section folds, and the link kinds start folded. Point at a folder color to light its notes, click to keep them lit.
+- **Keyboard and screen readers.** The rows of the legend and the details can be reached with <kbd>Tab</kbd>, moved through with <kbd>↑</kbd>/<kbd>↓</kbd> in the legend, and pressed with <kbd>Enter</kbd>. The <kbd>i</kbd> and <kbd>f</kbd> keys work while a Korean or Chinese input method is on.
+- **Panels fade in and out** the way they came. With reduced motion on, the view and the layout now stay still too; some of it still moved before.
+- Unlinked notes no longer drift far from the rest, so fitting the graph does not shrink it for the sake of a few strays.
+- The graph stays sharp when its window moves to a screen with another scale.
+
 ## 1.10.1
 
 - **Linked notes stay in the middle; unlinked notes wrap around them.** In a vault with many notes that link to nothing, those notes were held in a tight block in the middle, and its push drove every linked note out to the rim, so the links crossed the whole picture. Now the linked part sits in the middle and the unlinked notes form a ring around it, the way Obsidian's own graph does. Unlinked notes no longer push the linked ones, so the middle keeps its own shape.

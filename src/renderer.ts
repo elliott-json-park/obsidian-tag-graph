@@ -14,6 +14,7 @@ import {
   forceCollide, forceLink, forceManyBody, forceSimulation, forceX, forceY,
 } from 'd3-force';
 import { GEdge, GNode, GraphModel, folderLabel } from './model';
+import { Box, BoxIndex, TrailPoint, bringBack, edgeSpeed, springRate, stepSpring, trailSpeed, trimTrail } from './motion';
 
 export interface SimNode extends SimulationNodeDatum {
   id: string;
@@ -32,6 +33,9 @@ export interface SimNode extends SimulationNodeDatum {
   /** How far it has appeared this frame: scale (may overshoot) and opacity. */
   as: number;
   aa: number;
+  /** Its name's eased opacity, and which side of the node it was last written on (see SIDES). */
+  la: number;
+  side: number;
 }
 interface SimEdge extends SimulationLinkDatum<SimNode> {
   e: GEdge;
@@ -39,6 +43,8 @@ interface SimEdge extends SimulationLinkDatum<SimNode> {
   target: SimNode;
   dim: number;
   lit: number;
+  /** When it started to draw itself in (0: it is simply there). */
+  born: number;
 }
 
 export interface Theme {
@@ -48,10 +54,13 @@ export interface Theme {
   faint: string;
   accent: string;
   accentText: string;
+  /** Links written in a property: apart from the accent, which tag hubs resemble. */
+  link: string;
   font: string;
 }
 
-export interface DropVerdict { text: string; ok: boolean }
+/** `breaks`: the drop takes a link out, so there is nothing to hold the node by. */
+export interface DropVerdict { text: string; ok: boolean; breaks?: boolean }
 
 export interface RendererHost {
   facetColor(facetId: string): string;
@@ -60,7 +69,8 @@ export interface RendererHost {
   context(node: GNode | null, x: number, y: number): void;
   /** `linkKey`: Alt, Ctrl or Cmd is held (or the drag is by touch, which has no keys). */
   dropVerdict(dragged: GNode, target: GNode, linkKey: boolean): DropVerdict | null;
-  drop(dragged: GNode, target: GNode, linkKey: boolean): void;
+  /** Carry the drop out. Resolves to whether anything changed (false: cancelled, refused or failed). */
+  drop(dragged: GNode, target: GNode, linkKey: boolean): Promise<boolean>;
   hover(node: GNode | null, ev: PointerEvent | null): void;
   focusChanged(id: string | null): void;
 }
@@ -110,15 +120,45 @@ const MAGNET = 0.28, MAGNET_MS = 60;
  * of connected nodes there is no core to wrap.
  */
 const SHELL_CORE = 0.92, SHELL_GAP = 36, SHELL_PUSH = 0.5, SHELL_MIN_JOINED = 4;
+/**
+ * The shell has an outside too, wide enough to give each of its notes this much
+ * area. Past it they are drawn back in, so a few strays do not float far off
+ * and shrink everything else when fitting.
+ */
+const SHELL_ROOM = 900, SHELL_PULL = 0.3;
 /** Each step the connected core slides this share of the way back to the middle. */
 const CORE_RECENTER = 0.06;
 /** While a node is carried, each step the rest slides this share of the way back to where it was. */
 const DRAG_ANCHOR = 0.25;
 /** The simulation steps at a fixed rate, whatever the display's refresh rate. */
 const STEP_MS = 1000 / 60, MAX_STEPS = 3;
+/** Stepping stops for this frame once it has taken this long: a big graph settles slower rather than stuttering. */
+const STEP_BUDGET_MS = 9;
+/** Above this many nodes, far-away pushes are worked out more roughly. */
+const MANY_NODES = 800;
 /** A node let go while moving keeps some of its speed (in world units per step), up to a limit. */
 const THROW_KEEP = 0.55, THROW_MAX = 28, THROW_WINDOW_MS = 90;
 const LONG_PRESS_MS = 550;
+/** Time constant of the glide after the view is let go mid-pan, and how much of the graph must stay on screen. */
+const GLIDE_MS = 220, KEEP_PX = 90;
+/** While dragging, the view scrolls when the pointer rests this near the edge: top speed in px per ms, reached over a moment. */
+const EDGE_PX = 48, EDGE_SPEED = 1.1, EDGE_RAMP_MS = 280;
+/** About how long the view takes to fly somewhere (fit, focus, making room for a panel). */
+const VIEW_MS = 380;
+/**
+ * The pointer must rest on a node this long before the rest of the graph dims,
+ * so crossing the graph does not make it flash. Going from one lit node to the
+ * next is quicker, and leaving waits a moment in case the next one is near.
+ */
+const HOVER_MS = 90, HOVER_NEXT_MS = 45, HOVER_OUT_MS = 70;
+/**
+ * A dropped node is held beside its target until the edit comes back from the
+ * vault, instead of springing home and then being pulled over again.
+ */
+const TETHER_GAP = 22, TETHER_MS = 70, TETHER_WAIT_MS = 1500;
+/** A new edge draws itself from the note to what it joins; a removed one draws back in. */
+const EDGE_IN_MS = 340, EDGE_OUT_MS = 220;
+const LABEL_MS = 90;
 /** Wheel zoom glides to where the wheel points instead of jumping a notch at a time. */
 const ZOOM_EASE_MS = 90;
 /**
@@ -166,6 +206,11 @@ function radiusOf(g: GNode): number {
   return Math.min(11, 4 + Math.sqrt(g.count) * 0.9);
 }
 
+/** Where a name may sit, in order of preference: below its node, above, right, left. */
+const SIDES = 4;
+
+const edgeKey = (e: GEdge) => e.source + '>' + e.target + ':' + e.type + (e.kind || '');
+
 export class Renderer {
   readonly canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
@@ -184,7 +229,7 @@ export class Renderer {
   private k = 1;
   private fitted = false;
 
-  theme: Theme = { bg: '#fff', text: '#222', muted: '#888', faint: '#bbb', accent: '#7c5cff', accentText: '#fff', font: 'sans-serif' };
+  theme: Theme = { bg: '#fff', text: '#222', muted: '#888', faint: '#bbb', accent: '#7c5cff', accentText: '#fff', link: '#086ddd', font: 'sans-serif' };
   /** Screen space covered by overlays (legend, toolbar) that fitting should avoid. */
   insets = { left: 0, top: 0, right: 0, bottom: 0 };
   frozen = false;
@@ -192,7 +237,11 @@ export class Renderer {
   private gs: GraphSettings = { ...GRAPH_DEFAULTS };
   private aspect: [number, number] = [1, 1];
 
+  /** The node under the pointer, and the one whose neighbourhood is lit once the pointer has rested on it. */
   private hovered: SimNode | null = null;
+  private hoverLit: SimNode | null = null;
+  private hoverTimer: number | null = null;
+  private hoverEv: PointerEvent | null = null;
   private focusId: string | null = null;
   /** A node highlighted from outside the canvas, e.g. while its legend row is hovered. */
   private previewId: string | null = null;
@@ -203,8 +252,11 @@ export class Renderer {
   /** The highlight centre the current wave started from. */
   private waveCenter: string | null = null;
   /** Nodes that left with the last data change, shrinking away where they were. */
-  private ghosts: { n: SimNode; t0: number }[] = [];
-  private ripples: { x: number; y: number; r: number; color: string; t0: number }[] = [];
+  private ghosts: { n: SimNode; t0: number; into: string | null }[] = [];
+  private edgeGhosts: { e: SimEdge; t0: number }[] = [];
+  private ripples: { n: SimNode; color: string; t0: number }[] = [];
+  /** A drop on its way through the vault: `a` is held beside `b`, on the side (ux, uy) it came from. */
+  private tether: { a: string; b: string; ux: number; uy: number } | null = null;
   private badgeAt = 0;
 
   private pointers = new Map<number, { x: number; y: number }>();
@@ -216,7 +268,12 @@ export class Renderer {
   private grip: { x: number; y: number } | null = null;
   private magnet = 0;
   /** Recent pointer positions mid-drag, so a node let go while moving keeps going. */
-  private trail: { t: number; x: number; y: number }[] = [];
+  private trail: TrailPoint[] = [];
+  /** The same for the view while it is being panned, on screen. */
+  private panTrail: TrailPoint[] = [];
+  /** Where the carried node was picked up, and since when the pointer has been at the edge. */
+  private dragHome = { x: 0, y: 0 };
+  private edgeSince = 0;
   /** Time not yet stepped by the simulation. */
   private stepDebt = STEP_MS;
   /** Nodes with no connections, the rest, and the shell the first sit on; see applyShell. */
@@ -239,12 +296,24 @@ export class Renderer {
 
   private raf = 0;
   private dirty = true;
-  private viewAnim: { from: [number, number, number]; to: [number, number, number]; t0: number; ms: number } | null = null;
+  /** Where the view (tx, ty, k) is flying to, and how fast each part is going. */
+  private viewTo: [number, number, number] | null = null;
+  private viewVel: [number, number, number] = [0, 0, 0];
+  /** Where the view will come to rest after a pan was let go. */
+  private glide: { x: number; y: number } | null = null;
+  /** The view shows the whole graph because it was fitted, not moved by hand: keep it so when the pane changes. */
+  private autoView = true;
+  /** Where the view was before it made room for the details panel. */
+  private nudgeFrom: [number, number, number] | null = null;
+  private frameDt = 16;
+  private textWidths = new Map<string, number>();
+  private calm = window.matchMedia('(prefers-reduced-motion: reduce)');
   /** Where wheel zooming is headed, and the screen point it zooms around. */
   private zoomGoal: { k: number; sx: number; sy: number } | null = null;
   private lastFrame = 0;
   private ro: ResizeObserver;
   private destroyed = false;
+  private hidden = false;
 
   constructor(private parent: HTMLElement, private host: RendererHost) {
     this.canvas = parent.createEl('canvas', { cls: 'tag-graph-canvas', attr: { tabindex: '0' } });
@@ -263,6 +332,7 @@ export class Renderer {
     this.ro.disconnect();
     this.sim?.stop();
     this.clearPress();
+    this.clearHoverTimer();
   }
 
   /* ================================================================ data */
@@ -293,27 +363,36 @@ export class Renderer {
     const nodes: SimNode[] = model.nodes.map(g => {
       const old = this.byId.get(g.id);
       return old
-        ? { id: g.id, g, r: this.radius(g), dim: old.dim, lit: old.lit, grow: old.grow, born: old.born, bornMs: old.bornMs, waveAt: 0, as: old.as, aa: old.aa }
-        : { id: g.id, g, r: this.radius(g), dim: 0, lit: 0, grow: 1, born: -1, bornMs: 0, waveAt: 0, as: 1, aa: 1 };
+        ? { id: g.id, g, r: this.radius(g), dim: old.dim, lit: old.lit, grow: old.grow, born: old.born, bornMs: old.bornMs, waveAt: 0, as: old.as, aa: old.aa, la: old.la, side: old.side }
+        : { id: g.id, g, r: this.radius(g), dim: 0, lit: 0, grow: 1, born: -1, bornMs: 0, waveAt: 0, as: 1, aa: 1, la: 0, side: 0 };
     });
     const byId = new Map(nodes.map(n => [n.id, n]));
     if (this.motion()) {
       const now = performance.now();
-      for (const n of this.nodes) if (!byId.has(n.id) && n.x !== undefined) this.ghosts.push({ n, t0: now });
+      // A hub that was merged goes into the one it was dropped on.
+      const tie = this.tether;
+      for (const n of this.nodes) {
+        if (!byId.has(n.id) && n.x !== undefined) this.ghosts.push({ n, t0: now, into: tie && tie.a === n.id && byId.has(tie.b) ? tie.b : null });
+      }
     }
+    const before = new Map(this.edges.map(e => [edgeKey(e.e), e]));
+    const drawIn = !intro && this.motion() ? performance.now() : 0;
     const edges: SimEdge[] = [];
     const adj = new Map<string, Set<string>>();
     for (const n of nodes) adj.set(n.id, new Set());
     for (const e of model.edges) {
       const s = byId.get(e.source), t = byId.get(e.target);
       if (!s || !t) continue;
-      edges.push({ e, source: s, target: t, dim: Math.max(s.dim, t.dim), lit: 0 });
+      const key = edgeKey(e), old = before.get(key);
+      before.delete(key);
+      edges.push({ e, source: s, target: t, dim: old ? old.dim : Math.max(s.dim, t.dim), lit: old ? old.lit : 0, born: old ? old.born : drawIn });
       adj.get(s.id)!.add(t.id);
       adj.get(t.id)!.add(s.id);
     }
+    if (drawIn) for (const e of before.values()) if (e.source.x !== undefined && e.target.x !== undefined) this.edgeGhosts.push({ e, t0: drawIn });
     this.nodes = nodes; this.edges = edges; this.byId = byId; this.adj = adj;
+    this.rebind();
     if (this.focusId && !byId.has(this.focusId)) { this.focusId = null; this.host.focusChanged(null); }
-    if (this.hovered && !byId.has(this.hovered.id)) this.hovered = null;
     if (this.previewId && !byId.has(this.previewId)) this.previewId = null;
 
     const fresh = this.place();
@@ -322,13 +401,32 @@ export class Renderer {
     const now = performance.now(), pop = !intro && this.motion();
     for (const n of nodes) if (n.born < 0) { n.born = pop ? now + hash(n.id) % 90 : 0; n.bornMs = POP_MS; }
     if (intro) this.bloom();
+    // The edit a drop was waiting for has arrived: let the node go and mark what it joined.
+    const tie = this.tether;
+    if (tie && (!byId.has(tie.a) || !byId.has(tie.b) || adj.get(tie.a)!.has(tie.b))) {
+      this.tether = null;
+      this.pulse(tie.b);
+    }
     this.dirty = true;
     this.loop();
   }
 
+  /** The data changed under the pointer: point what is hovered or carried at the new nodes. */
+  private rebind(): void {
+    const now = (n: SimNode | null) => n ? this.byId.get(n.id) || null : null;
+    this.hovered = now(this.hovered);
+    this.hoverLit = now(this.hoverLit);
+    if (this.down) this.down.node = now(this.down.node);
+    if (!this.dragging) return;
+    const carried = now(this.dragging);
+    if (!carried) { this.cancelDrag(); return; }
+    this.dragging = carried;
+    this.dropTarget = null; this.verdict = null; this.held = null; this.magnet = 0;
+  }
+
   /** Motion on, and the reader has not asked their system for less of it. */
   private motion(): boolean {
-    return this.animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    return this.animate && !this.calm.matches;
   }
 
   /**
@@ -366,7 +464,7 @@ export class Renderer {
     const n = this.byId.get(id);
     if (!n || n.x === undefined || n.y === undefined || !this.motion()) return;
     const color = n.g.type === 'note' ? this.theme.accent : this.host.facetColor(n.g.facet!);
-    this.ripples.push({ x: n.x, y: n.y, r: n.r, color, t0: performance.now() });
+    this.ripples.push({ n, color, t0: performance.now() });
     this.dirty = true;
     this.loop();
   }
@@ -446,7 +544,7 @@ export class Renderer {
         // so their crowd cannot squeeze the connected core out of shape.
         .strength(n => n === this.dragging || !this.adj.get(n.id)!.size ? 0
           : repel * (n.g.type === 'hub' ? -180 - Math.min(320, Math.sqrt(n.g.count) * 40) : n.g.type === 'subhub' ? -110 : -38))
-        .distanceMax(900).theta(0.9))
+        .distanceMax(900).theta(this.nodes.length > MANY_NODES ? 1.3 : 0.9))
       // ...and they spread one another out along the shell.
       .force('loners', this.amongLoners(forceManyBody<SimNode>()
         .strength(n => n === this.dragging ? 0 : repel * -20).distanceMax(400).theta(0.9)))
@@ -526,11 +624,18 @@ export class Renderer {
     }
     const s = this.shell;
     if (!s) return;
+    const outer = 1 + (SHELL_GAP + loners.length * SHELL_ROOM / (Math.PI * (s.a + s.b))) / Math.min(s.a, s.b);
     for (const n of loners) {
       if (n === this.dragging || n.x === undefined || n.y === undefined) continue;
       let dx = n.x - s.x, dy = n.y - s.y;
       let e = Math.hypot(dx / s.a, dy / s.b);
-      if (e >= 1) continue;
+      if (e >= 1) {
+        if (e > outer) {
+          const f = (outer - e) / e * SHELL_PULL * alpha;
+          n.vx = (n.vx ?? 0) + dx * f; n.vy = (n.vy ?? 0) + dy * f;
+        }
+        continue;
+      }
       if (e < 1e-3) { const a = (hash(n.id) % 3600) / 3600 * TAU; dx = Math.cos(a); dy = Math.sin(a); e = Math.hypot(dx / s.a, dy / s.b); }
       const f = (1 - e) / e * SHELL_PUSH * alpha;
       n.vx = (n.vx ?? 0) + dx * f; n.vy = (n.vy ?? 0) + dy * f;
@@ -599,7 +704,7 @@ export class Renderer {
     const share = fresh / total;
     sim.alpha(share > 0.5 ? 1 : Math.max(0.12, Math.min(0.6, share * 2)));
     if (this.frozen) { sim.alpha(0); return; }
-    this.settle(this.animate ? 0.08 : sim.alphaMin(), this.animate ? 220 : 1600);
+    this.settle(this.motion() ? 0.08 : sim.alphaMin(), this.motion() ? 220 : 1600);
     if (!this.fitted && this.w > 0) { this.fitNow(null, false); this.fitted = true; }
   }
 
@@ -609,7 +714,7 @@ export class Renderer {
     if (!sim) return;
     const t0 = performance.now();
     while (sim.alpha() > until && performance.now() - t0 < budgetMs) sim.tick();
-    if (!this.animate) sim.alpha(0);
+    if (!this.motion()) sim.alpha(0);
   }
 
   relayout(): void {
@@ -668,9 +773,8 @@ export class Renderer {
   ensureVisible(id: string): void {
     const n = this.byId.get(id);
     if (!n || n.x === undefined || n.y === undefined || this.w <= 1) return;
-    const ins = this.w - this.insets.left - this.insets.right > 320 ? this.insets : { left: 0, top: 0, right: 0, bottom: 0 };
-    const [tx, ty] = this.viewAnim ? [this.viewAnim.to[0], this.viewAnim.to[1]] : [this.tx, this.ty];
-    const k = this.viewAnim ? this.viewAnim.to[2] : this.k;
+    const ins = this.free();
+    const [tx, ty, k] = this.viewTo || [this.tx, this.ty, this.k];
     // The node and its neighbours, on screen as they will be.
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (const m of [n, ...[...this.adj.get(id) || []].map(i => this.byId.get(i)!)]) {
@@ -686,11 +790,39 @@ export class Renderer {
     };
     const dx = shift(x0, x1, fx0, fx1, n.x * k + tx), dy = shift(y0, y1, fy0, fy1, n.y * k + ty);
     if (Math.abs(dx) < 2 && Math.abs(dy) < 2) return;
-    const to: [number, number, number] = [tx + dx, ty + dy, k];
-    if (this.motion()) this.viewAnim = { from: [this.tx, this.ty, this.k], to, t0: performance.now(), ms: 360 };
-    else { [this.tx, this.ty, this.k] = to; this.viewAnim = null; }
+    if (!this.nudgeFrom) this.nudgeFrom = [tx, ty, k];
+    this.flyTo([tx + dx, ty + dy, k], true);
+  }
+
+  /** The panel the view made room for has closed: go back, unless the reader has moved the view since. */
+  releaseNudge(): void {
+    const back = this.nudgeFrom;
+    this.nudgeFrom = null;
+    if (back) this.flyTo(back, true);
+  }
+
+  /** Move the view, on a spring that keeps its speed if it is sent somewhere else on the way. */
+  private flyTo(to: [number, number, number], animate: boolean): void {
+    if (animate && this.motion()) {
+      if (!this.viewTo) this.viewVel = this.glide ? [(this.glide.x - this.tx) / GLIDE_MS, (this.glide.y - this.ty) / GLIDE_MS, 0] : [0, 0, 0];
+      this.viewTo = to;
+    } else {
+      [this.tx, this.ty, this.k] = to;
+      this.viewTo = null;
+    }
+    this.glide = null;
+    this.zoomGoal = null;
     this.dirty = true;
     this.loop();
+  }
+
+  /** The reader takes the view over: whatever it was doing by itself stops here. */
+  private takeView(): void {
+    this.viewTo = null;
+    this.glide = null;
+    this.zoomGoal = null;
+    this.nudgeFrom = null;
+    this.autoView = false;
   }
 
   /** Fit the view to a group of nodes. */
@@ -709,7 +841,7 @@ export class Renderer {
 
   /** Zoom out or in around the middle of the view. */
   zoomBy(f: number): void {
-    this.zoomAt(this.w / 2, this.h / 2, this.k * f);
+    this.zoomTowards(this.w / 2, this.h / 2, f);
   }
 
   /** Highlight a node as if it were hovered, e.g. while its legend row is. */
@@ -730,7 +862,7 @@ export class Renderer {
   /** What the highlight radiates from: the node being carried, else the hovered one, a preview, the focus. */
   private centerId(): string | null {
     if (this.dragging) return this.dragging.id;
-    return this.hovered?.id || this.previewId || this.focusId;
+    return this.hoverLit?.id || this.previewId || this.focusId;
   }
 
   /**
@@ -748,6 +880,11 @@ export class Renderer {
 
   private highlight(): { all: Set<string>; core: Set<string> | null } | null {
     const center = this.centerId();
+    // A group pointed at from the details of the focused node: that part of its neighbourhood.
+    if (center && center === this.focusId && this.spotlight && !this.dragging) {
+      const core = this.coreSet(center);
+      return { all: new Set([...core, ...this.spotlight]), core };
+    }
     if (center) {
       const core = this.coreSet(center);
       const all = new Set<string>(core);
@@ -788,12 +925,14 @@ export class Renderer {
       return v;
     };
     const over = this.dragging && this.dropTarget && this.verdict?.ok ? this.dropTarget : null;
+    const pressed = this.down && !this.down.moved ? this.down.node : null;
+    const moving = this.motion();
     const pointed = this.hovered || (this.previewId ? this.byId.get(this.previewId) : null) || null;
     for (const n of this.nodes) {
       const on = !!hl && hl.has(n.id);
       n.dim = ease(n.dim, hl && !on ? 1 : 0, n.waveAt);
       n.lit = ease(n.lit, on && core ? 1 : 0, n.waveAt);
-      n.grow = ease(n.grow, n === over ? 1.22 : n === pointed || n === this.dragging ? 1.12 : 1);
+      n.grow = ease(n.grow, !moving ? 1 : n === over ? 1.22 : n === pressed ? 0.94 : n === pointed || n === this.dragging ? 1.12 : 1);
     }
     for (const e of this.edges) {
       const on = !!hl && this.edgeOn(e, hl, core);
@@ -816,7 +955,7 @@ export class Renderer {
     const c = center && !this.dragging ? this.byId.get(center) : undefined;
     const cx = c?.x, cy = c?.y;
     const wave = cx !== undefined && cy !== undefined && this.motion();
-    const max = this.hovered || this.previewId ? WAVE_MAX_MS * 0.6 : WAVE_MAX_MS;
+    const max = this.hoverLit || this.previewId ? WAVE_MAX_MS * 0.6 : WAVE_MAX_MS;
     for (const n of this.nodes) {
       n.waveAt = wave && n.x !== undefined && n.y !== undefined
         ? now + Math.min(max, Math.hypot(n.x - cx, n.y - cy) * this.k / WAVE_SPEED)
@@ -828,10 +967,15 @@ export class Renderer {
 
   private resize(): void {
     const r = this.parent.getBoundingClientRect();
+    // Behind another tab it has no size. Keep the one it had, and rest until it is seen again.
+    const back = this.hidden;
+    this.hidden = r.width < 1 || r.height < 1;
+    if (this.hidden && this.w > 0) return;
+    if (back) { this.dirty = true; this.loop(); }
     const w = Math.max(1, Math.floor(r.width)), h = Math.max(1, Math.floor(r.height));
-    const dpr = window.devicePixelRatio || 1;
+    const dpr = this.canvas.win.devicePixelRatio || 1;
     if (w === this.w && h === this.h && dpr === this.dpr) return;
-    const first = this.w === 0;
+    const first = this.w === 0, reshaped = w !== this.w || h !== this.h;
     // Keep the world point at the centre where it was.
     const cx = (this.w / 2 - this.tx) / this.k, cy = (this.h / 2 - this.ty) / this.k;
     this.w = w; this.h = h; this.dpr = dpr;
@@ -840,14 +984,28 @@ export class Renderer {
     if (first || !this.fitted) {
       if (this.nodes.length) { this.fitNow(null, false); this.fitted = true; }
       else { this.tx = w / 2; this.ty = h / 2; }
+    } else if (this.autoView && reshaped && this.nodes.length) {
+      // It was showing everything: go on showing everything.
+      this.fitNow(null, false);
     } else {
       this.tx = w / 2 - cx * this.k; this.ty = h / 2 - cy * this.k;
+      this.viewTo = null; this.glide = null; this.nudgeFrom = null;
     }
     this.dirty = true;
     this.loop();
   }
 
   fit(): void { this.fitNow(null, true); }
+
+  /** Something beside the graph opened or closed: fit again, but only if the view was fitted to begin with. */
+  refit(): void { if (this.autoView && !this.nudgeFrom) this.fitNow(null, true); }
+
+  /** What the overlays take up, each way only as long as the graph would still have room beside them. */
+  private free(): { left: number; top: number; right: number; bottom: number } {
+    const i = this.insets;
+    const wide = this.w - i.left - i.right > 320, tall = this.h - i.top - i.bottom > 200;
+    return { left: wide ? i.left : 0, right: wide ? i.right : 0, top: tall ? i.top : 0, bottom: tall ? i.bottom : 0 };
+  }
 
   private fitNow(only: Set<string> | null, animate: boolean): void {
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -859,31 +1017,86 @@ export class Renderer {
     }
     if (!isFinite(x0) || this.w <= 1) return;
     const pad = 40;
-    // Overlays only count when the graph would still have room beside them.
-    const ins = this.w - this.insets.left - this.insets.right > 320 ? this.insets : { left: 0, top: 0, right: 0, bottom: 0 };
+    const ins = this.free();
     const aw = this.w - ins.left - ins.right - pad * 2, ah = this.h - ins.top - ins.bottom - pad * 2;
     const k = Math.max(0.05, Math.min(2.5, Math.min(aw / Math.max(1, x1 - x0), ah / Math.max(1, y1 - y0))));
     const cx = ins.left + pad + aw / 2, cy = ins.top + pad + ah / 2;
     const tx = cx - ((x0 + x1) / 2) * k, ty = cy - ((y0 + y1) / 2) * k;
-    this.zoomGoal = null;
-    if (animate && this.animate) {
-      this.viewAnim = { from: [this.tx, this.ty, this.k], to: [tx, ty, k], t0: performance.now(), ms: 320 };
-    } else {
-      this.tx = tx; this.ty = ty; this.k = k; this.viewAnim = null;
-    }
-    this.dirty = true;
-    this.loop();
+    this.autoView = !only;
+    this.nudgeFrom = null;
+    this.flyTo([tx, ty, k], animate);
   }
 
   private zoomAt(sx: number, sy: number, k: number): void {
     k = Math.max(0.05, Math.min(6, k));
     const wx = (sx - this.tx) / this.k, wy = (sy - this.ty) / this.k;
+    this.takeView();
     this.k = k;
     this.tx = sx - wx * k; this.ty = sy - wy * k;
-    this.viewAnim = null;
-    this.zoomGoal = null;
     this.dirty = true;
     this.loop();
+  }
+
+  /** Zoom by a factor around a screen point, gliding there; quick turns of the wheel add up. */
+  private zoomTowards(sx: number, sy: number, f: number): void {
+    const k = Math.max(0.05, Math.min(6, (this.zoomGoal ? this.zoomGoal.k : this.k) * f));
+    if (!this.motion()) { this.zoomAt(sx, sy, k); return; }
+    this.takeView();
+    this.zoomGoal = { k, sx, sy };
+    this.dirty = true;
+    this.loop();
+  }
+
+  /** How far the view would have to move for enough of the graph to be on screen. */
+  private lost(tx: number, ty: number): [number, number] {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of this.nodes) {
+      if (n.x === undefined || n.y === undefined) continue;
+      x0 = Math.min(x0, n.x - n.r); x1 = Math.max(x1, n.x + n.r); y0 = Math.min(y0, n.y - n.r); y1 = Math.max(y1, n.y + n.r);
+    }
+    if (!isFinite(x0)) return [0, 0];
+    const k = this.k;
+    return [bringBack(x0 * k + tx, x1 * k + tx, this.w, KEEP_PX), bringBack(y0 * k + ty, y1 * k + ty, this.h, KEEP_PX)];
+  }
+
+  /** The view was let go mid-pan: carry on at the same speed and slow to rest, but never lose the graph. */
+  private letGlide(): void {
+    const [vx, vy] = this.motion() ? trailSpeed(this.panTrail, performance.now()) : [0, 0];
+    this.panTrail = [];
+    let x = this.tx + vx * GLIDE_MS, y = this.ty + vy * GLIDE_MS;
+    const [bx, by] = this.lost(x, y);
+    x += bx; y += by;
+    if (Math.hypot(x - this.tx, y - this.ty) < 1) return;
+    if (!this.motion()) { this.tx = x; this.ty = y; } else this.glide = { x, y };
+    this.dirty = true;
+    this.loop();
+  }
+
+  /** Move the view one frame along its flight or its glide. Returns true while it is still under way. */
+  private stepView(dt: number): boolean {
+    const to = this.viewTo;
+    if (to) {
+      const rate = springRate(VIEW_MS), cur = [this.tx, this.ty, this.k];
+      let rest = true;
+      for (let i = 0; i < 3; i++) {
+        const s = stepSpring({ x: cur[i], v: this.viewVel[i] }, to[i], rate, dt);
+        cur[i] = s.x; this.viewVel[i] = s.v;
+        // Positions to a fraction of a pixel; the zoom to where the far side of the view moves no more than that.
+        const off = Math.abs(s.x - to[i]) * (i < 2 ? 1 : this.w / to[2]);
+        const speed = Math.abs(s.v) * 16 * (i < 2 ? 1 : this.w / to[2]);
+        if (off > 0.3 || speed > 0.3) rest = false;
+      }
+      [this.tx, this.ty, this.k] = rest ? to : cur;
+      if (rest) this.viewTo = null;
+      return !rest;
+    }
+    const g = this.glide;
+    if (!g) return false;
+    const a = 1 - Math.exp(-dt / GLIDE_MS);
+    this.tx += (g.x - this.tx) * a; this.ty += (g.y - this.ty) * a;
+    if (Math.hypot(g.x - this.tx, g.y - this.ty) > 0.3) return true;
+    this.glide = null;
+    return false;
   }
 
   /** Move one frame's worth towards the wheel's zoom goal, keeping the point under the pointer still. */
@@ -942,18 +1155,14 @@ export class Renderer {
     c.addEventListener('pointerleave', ev => {
       // A finger lifting also "leaves"; on touch the tapped note's card should stay.
       if (ev.pointerType !== 'mouse') return;
-      if (!this.down && this.hovered) { this.hovered = null; this.host.hover(null, null); this.dirty = true; this.loop(); }
+      if (!this.down && (this.hovered || this.hoverLit)) { this.dropHover(); this.host.hover(null, null); this.dirty = true; this.loop(); }
     });
     c.addEventListener('wheel', ev => {
       ev.preventDefault();
       const [sx, sy] = this.local(ev);
-      const f = Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 0.05 : 0.0015));
-      const k = Math.max(0.05, Math.min(6, (this.zoomGoal ? this.zoomGoal.k : this.k) * f));
-      if (!this.motion()) { this.zoomAt(sx, sy, k); return; }
-      this.viewAnim = null;
-      this.zoomGoal = { k, sx, sy };
-      this.dirty = true;
-      this.loop();
+      // A pinch on a trackpad comes as a wheel with Ctrl and small steps; a wheel notch is around 100.
+      const pinch = ev.ctrlKey && ev.deltaMode === 0 && Math.abs(ev.deltaY) < 50;
+      this.zoomTowards(sx, sy, Math.exp(-ev.deltaY * (ev.deltaMode === 1 ? 0.05 : pinch ? 0.01 : 0.0015)));
     }, { passive: false });
     c.addEventListener('contextmenu', ev => {
       ev.preventDefault();
@@ -1006,6 +1215,7 @@ export class Renderer {
       this.clearPress();
       if (this.dragging) this.cancelDrag();
       this.down = null;
+      this.takeView();
       const [a, b] = [...this.pointers.values()];
       const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
       const [wx, wy] = this.toWorld(cx, cy);
@@ -1018,7 +1228,11 @@ export class Renderer {
     this.down = { id: ev.pointerId, x: sx, y: sy, node, moved: false, button: ev.button, mod: ev.ctrlKey || ev.metaKey };
     this.dragTouch = ev.pointerType !== 'mouse';
     this.dragKeys = ev.altKey || ev.ctrlKey || ev.metaKey;
-    this.viewAnim = null;
+    // A press catches the view wherever it has got to, and shows on the node at once.
+    this.viewTo = null; this.glide = null;
+    this.panTrail = [{ t: performance.now(), x: sx, y: sy }];
+    this.dirty = true;
+    this.loop();
     if (ev.pointerType !== 'mouse') {
       this.clearPress();
       this.pressTimer = window.setTimeout(() => {
@@ -1044,7 +1258,6 @@ export class Renderer {
       const [a, b] = [...this.pointers.values()];
       const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
       const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
-      this.zoomGoal = null;
       this.k = Math.max(0.05, Math.min(6, this.pinch.k * d / this.pinch.d));
       this.tx = cx - this.pinch.wx * this.k; this.ty = cy - this.pinch.wy * this.k;
       this.dirty = true; this.loop();
@@ -1064,38 +1277,63 @@ export class Renderer {
     if (!d.moved) return;
 
     if (this.dragging) {
-      const [wx, wy] = this.toWorld(sx, sy);
-      const n = this.dragging;
-      this.grip = { x: wx, y: wy };
-      const now = performance.now();
-      this.trail.push({ t: now, x: wx, y: wy });
-      while (this.trail.length > 2 && now - this.trail[0].t > THROW_WINDOW_MS) this.trail.shift();
       this.dragScreen = { x: sx, y: sy };
-      const target = this.hit(sx, sy, n, DROP_CATCH_PX);
-      if (target !== this.dropTarget) {
-        this.dropTarget = target;
-        this.verdict = target ? this.host.dropVerdict(n.g, target.g, this.linkKey()) : null;
-        this.badgeAt = now;
-        this.magnet = 0;
-        this.holdTarget(target);
-      } else this.setLinkKey(ev);
-      this.placeCarried();
-      this.edgePan(sx, sy);
+      this.setLinkKey(ev);
+      this.trackCarried();
+      const g = this.grip!, now = performance.now();
+      this.trail.push({ t: now, x: g.x, y: g.y });
+      trimTrail(this.trail, now, THROW_WINDOW_MS);
     } else {
+      if (sx !== d.x || sy !== d.y) this.takeView();
       this.tx += sx - d.x; this.ty += sy - d.y;
       d.x = sx; d.y = sy;
+      const now = performance.now();
+      this.panTrail.push({ t: now, x: sx, y: sy });
+      trimTrail(this.panTrail, now, THROW_WINDOW_MS);
     }
     this.dirty = true;
     this.loop();
   }
 
-  /** While dragging near the edge, scroll the view so far-away targets can be reached. */
-  private edgePan(sx: number, sy: number): void {
-    const m = 28, v = 9;
-    let dx = 0, dy = 0;
-    if (sx < m) dx = v; else if (sx > this.w - m) dx = -v;
-    if (sy < m) dy = v; else if (sy > this.h - m) dy = -v;
-    if (dx || dy) { this.tx += dx; this.ty += dy; }
+  /** Work out what the carried node is over, from where the pointer is on screen. */
+  private trackCarried(): void {
+    const n = this.dragging;
+    if (!n) return;
+    const { x: sx, y: sy } = this.dragScreen;
+    const [wx, wy] = this.toWorld(sx, sy);
+    this.grip = { x: wx, y: wy };
+    const target = this.hit(sx, sy, n, DROP_CATCH_PX);
+    if (target !== this.dropTarget) {
+      this.dropTarget = target;
+      this.verdict = target ? this.host.dropVerdict(n.g, target.g, this.linkKey()) : null;
+      this.badgeAt = performance.now();
+      this.magnet = 0;
+      this.holdTarget(target);
+    }
+    this.placeCarried();
+  }
+
+  /**
+   * While a node is carried to the edge the view scrolls, for as long as the
+   * pointer rests there, so far-away targets can be reached. Not while over a
+   * target: that would pull it out from under the drop.
+   */
+  private stepEdge(now: number, dt: number): boolean {
+    if (!this.dragging) return false;
+    const { x, y } = this.dragScreen;
+    const vx = this.verdict?.ok ? 0 : edgeSpeed(x, this.w, EDGE_PX, EDGE_SPEED);
+    const vy = this.verdict?.ok ? 0 : edgeSpeed(y, this.h, EDGE_PX, EDGE_SPEED);
+    if (!vx && !vy) { this.edgeSince = 0; return false; }
+    if (!this.edgeSince) this.edgeSince = now;
+    const ramp = clamp01((now - this.edgeSince) / EDGE_RAMP_MS);
+    const dx = vx * dt * ramp, dy = vy * dt * ramp;
+    // Scrolling on past the last of the graph would only lose it.
+    const [bx, by] = this.lost(this.tx + dx, this.ty + dy);
+    this.takeView();
+    if (!bx) this.tx += dx;
+    if (!by) this.ty += dy;
+    this.trackCarried();
+    return true;
   }
 
   private onUp(ev: PointerEvent): void {
@@ -1109,7 +1347,16 @@ export class Renderer {
       window.addEventListener('click', swallow, { capture: true, once: true });
       window.setTimeout(() => window.removeEventListener('click', swallow, { capture: true }), 600);
     }
-    if (this.pinch) { if (this.pointers.size < 2) this.pinch = null; return; }
+    if (this.pinch) {
+      if (this.pointers.size >= 2) return;
+      this.pinch = null;
+      // One finger is still down: it goes on moving the view.
+      for (const [id, p] of this.pointers) {
+        this.down = { id, x: p.x, y: p.y, node: null, moved: true, button: 0, mod: false };
+        this.panTrail = [];
+      }
+      return;
+    }
     const d = this.down;
     if (!d || d.id !== ev.pointerId) return;
     this.down = null;
@@ -1118,11 +1365,17 @@ export class Renderer {
     if (this.dragging) {
       this.setLinkKey(ev);
       const n = this.dragging, target = this.dropTarget, verdict = this.verdict, key = this.linkKey();
-      this.endDrag(!(target && verdict && verdict.ok));
-      if (target && verdict && verdict.ok) { this.pulse(target.id); this.host.drop(n.g, target.g, key); }
+      const taken = !!target && !!verdict && verdict.ok;
+      this.endDrag(!taken);
+      if (target && taken) {
+        const done = this.host.drop(n.g, target.g, key);
+        if (verdict.breaks) this.pulse(target.id); else this.tie(n, target, done);
+      }
       return;
     }
-    if (d.moved) return;
+    this.dirty = true;
+    this.loop();
+    if (d.moved) { this.letGlide(); return; }
 
     // A click.
     const n = d.node;
@@ -1137,7 +1390,8 @@ export class Renderer {
         const now = performance.now();
         if (this.lastTap.id !== n.id || now - this.lastTap.t > 2500) {
           this.lastTap = { t: now, id: n.id };
-          this.hovered = n;
+          this.clearHoverTimer();
+          this.hovered = n; this.hoverLit = n;
           this.host.hover(n.g, ev);
           this.dirty = true; this.loop();
           return;
@@ -1162,13 +1416,76 @@ export class Renderer {
 
   private updateHover(sx: number, sy: number, ev: PointerEvent): void {
     const n = this.hit(sx, sy);
+    this.hoverEv = ev;
     if (n !== this.hovered) {
       this.hovered = n;
       this.canvas.toggleClass('is-over-node', !!n);
+      this.clearHoverTimer();
+      if (n !== this.hoverLit) {
+        this.hoverTimer = window.setTimeout(() => {
+          this.hoverTimer = null;
+          this.hoverLit = this.hovered;
+          if (this.hovered && this.hoverEv) this.host.hover(this.hovered.g, this.hoverEv);
+          this.dirty = true;
+          this.loop();
+        }, !n ? HOVER_OUT_MS : this.hoverLit ? HOVER_NEXT_MS : HOVER_MS);
+      }
       this.dirty = true;
       this.loop();
     }
-    this.host.hover(n?.g || null, ev);
+    if (!n) this.host.hover(null, null);
+    else if (n === this.hoverLit) this.host.hover(n.g, ev);
+  }
+
+  private clearHoverTimer(): void {
+    if (this.hoverTimer !== null) { window.clearTimeout(this.hoverTimer); this.hoverTimer = null; }
+  }
+
+  private dropHover(): void {
+    this.clearHoverTimer();
+    this.hovered = null;
+    this.hoverLit = null;
+  }
+
+  /* ---------------------------------------------------------------- after a drop */
+
+  /** Hold `n` beside `target` until the edit shows up in the data, or it turns out there is none. */
+  private tie(n: SimNode, target: SimNode, done: Promise<boolean>): void {
+    if (n.x === undefined || target.x === undefined || target.y === undefined) return;
+    let ux = this.dragHome.x - target.x, uy = this.dragHome.y - target.y;
+    const d = Math.hypot(ux, uy);
+    if (d < 1) { const a = (hash(n.id) % 3600) / 3600 * TAU; ux = Math.cos(a); uy = Math.sin(a); } else { ux /= d; uy /= d; }
+    const tie = { a: n.id, b: target.id, ux, uy };
+    this.tether = tie;
+    const free = () => { if (this.tether === tie) this.untie(); };
+    done.then(changed => {
+      // Changed: the data follows shortly. If it never does (the base filters it out, say), let go all the same.
+      if (changed) window.setTimeout(free, TETHER_WAIT_MS); else free();
+    }, free);
+    this.dirty = true;
+    this.loop();
+  }
+
+  private untie(): void {
+    const n = this.tether ? this.byId.get(this.tether.a) : undefined;
+    this.tether = null;
+    if (n && n !== this.dragging) { n.fx = null; n.fy = null; }
+    if (this.sim && !this.frozen) this.sim.alpha(Math.max(this.sim.alpha(), RELEASE_ALPHA));
+    this.dirty = true;
+    this.loop();
+  }
+
+  private stepTether(dt: number): boolean {
+    const tie = this.tether;
+    if (!tie) return false;
+    const n = this.byId.get(tie.a), t = this.byId.get(tie.b);
+    if (!n || !t || n.x === undefined || n.y === undefined || t.x === undefined || t.y === undefined) return false;
+    const gap = t.r + n.r + (n.g.type === 'note' ? TETHER_GAP : TETHER_GAP / 2);
+    const x = t.x + tie.ux * gap, y = t.y + tie.uy * gap;
+    const a = this.motion() ? 1 - Math.exp(-dt / TETHER_MS) : 1;
+    n.x += (x - n.x) * a; n.y += (y - n.y) * a;
+    n.fx = n.x; n.fy = n.y; n.vx = 0; n.vy = 0;
+    return Math.hypot(x - n.x, y - n.y) > 0.2;
   }
 
   /** Alt, Ctrl or Cmd held — or a drag by touch or pen, which has no keys to hold. */
@@ -1190,8 +1507,12 @@ export class Renderer {
   }
 
   private startDrag(n: SimNode): void {
+    if (this.tether && (this.tether.a === n.id || this.tether.b === n.id)) this.untie();
     this.dragging = n;
-    this.hovered = null;
+    this.dragHome = { x: n.x ?? 0, y: n.y ?? 0 };
+    this.dragScreen = { x: (n.x ?? 0) * this.k + this.tx, y: (n.y ?? 0) * this.k + this.ty };
+    this.edgeSince = 0;
+    this.dropHover();
     this.host.hover(null, null);
     this.canvas.addClass('is-dragging');
     n.fx = n.x; n.fy = n.y;
@@ -1205,7 +1526,7 @@ export class Renderer {
     this.applyForces();
     // The layout stays alive while a node is carried, so its neighbours follow
     // it. Only a frozen or motionless graph holds still.
-    if (this.sim && !this.frozen && this.animate) this.sim.alphaTarget(DRAG_ALPHA).alpha(Math.max(this.sim.alpha(), DRAG_ALPHA));
+    if (this.sim && !this.frozen && this.motion()) this.sim.alphaTarget(DRAG_ALPHA).alpha(Math.max(this.sim.alpha(), DRAG_ALPHA));
   }
 
   /**
@@ -1231,12 +1552,8 @@ export class Renderer {
    * simulation step, kept in part and capped. Zero if the pointer had stopped.
    */
   private flingSpeed(): [number, number] {
-    const tr = this.trail, now = performance.now();
-    if (tr.length < 2) return [0, 0];
-    const a = tr[0], b = tr[tr.length - 1];
-    const ms = b.t - a.t;
-    if (ms < 8 || now - b.t > 50) return [0, 0];
-    let vx = (b.x - a.x) / ms * STEP_MS * THROW_KEEP, vy = (b.y - a.y) / ms * STEP_MS * THROW_KEEP;
+    let [vx, vy] = trailSpeed(this.trail, performance.now());
+    vx *= STEP_MS * THROW_KEEP; vy *= STEP_MS * THROW_KEEP;
     const v = Math.hypot(vx, vy);
     if (v > THROW_MAX) { vx *= THROW_MAX / v; vy *= THROW_MAX / v; }
     return [vx, vy];
@@ -1246,7 +1563,7 @@ export class Renderer {
   private endDrag(fling = false): void {
     const n = this.dragging;
     if (!n) return;
-    const [vx, vy] = fling && this.animate && !this.frozen ? this.flingSpeed() : [0, 0];
+    const [vx, vy] = fling && this.motion() && !this.frozen ? this.flingSpeed() : [0, 0];
     this.dragging = null;
     this.dropTarget = null;
     this.verdict = null;
@@ -1271,7 +1588,7 @@ export class Renderer {
   /* ============================================================ frame loop */
 
   private loop(): void {
-    if (this.raf || this.destroyed) return;
+    if (this.raf || this.destroyed || this.hidden) return;
     this.raf = window.requestAnimationFrame(() => {
       this.raf = 0;
       if (this.destroyed) return;
@@ -1280,36 +1597,41 @@ export class Renderer {
       // After an idle spell the first frame counts as one ordinary frame, not the whole pause.
       const dt = this.lastFrame && now - this.lastFrame < 100 ? now - this.lastFrame : 16;
       this.lastFrame = now;
+      this.frameDt = dt;
+      if ((this.canvas.win.devicePixelRatio || 1) !== this.dpr) this.resize();
       if (this.zoomGoal) {
         if (this.stepZoom(dt)) again = true;
         this.dirty = true;
       }
+      if (this.stepEdge(now, dt)) again = true;
+      if (this.tether) {
+        if (this.stepTether(dt)) again = true;
+        this.dirty = true;
+      }
       if (this.dragging && this.grip) {
         // The lean towards a drop target eases in, and lets go at once.
-        const want = this.dropTarget && this.verdict?.ok && this.animate ? 1 : 0;
+        const want = this.dropTarget && this.verdict?.ok && this.motion() ? 1 : 0;
         this.magnet = want ? this.magnet + (1 - this.magnet) * (1 - Math.exp(-dt / MAGNET_MS)) : 0;
         if (want && this.magnet < 0.99) again = true;
         this.placeCarried();
         this.dirty = true;
       }
       const sim = this.sim;
-      if (sim && !this.frozen && (sim.alpha() > sim.alphaMin() || (this.dragging && this.animate))) {
-        if (this.animate) {
+      if (sim && !this.frozen && (sim.alpha() > sim.alphaMin() || (this.dragging && this.motion()))) {
+        if (this.motion()) {
           // Step at a fixed 60 a second: a 120 Hz display must not run the layout twice as fast.
           this.stepDebt = Math.min(this.stepDebt + dt, STEP_MS * MAX_STEPS);
-          while (this.stepDebt >= STEP_MS) { sim.tick(); this.stepDebt -= STEP_MS; }
+          while (this.stepDebt >= STEP_MS) {
+            sim.tick();
+            this.stepDebt -= STEP_MS;
+            if (performance.now() - now > STEP_BUDGET_MS) { this.stepDebt %= STEP_MS; break; }
+          }
           again = true; this.dirty = true;
         }
         else { this.settle(sim.alphaMin(), 400); this.dirty = true; }
       } else this.stepDebt = STEP_MS;
-      if (this.viewAnim) {
-        const a = this.viewAnim;
-        const p = Math.min(1, (performance.now() - a.t0) / a.ms);
-        const e = 1 - Math.pow(1 - p, 3);
-        this.tx = a.from[0] + (a.to[0] - a.from[0]) * e;
-        this.ty = a.from[1] + (a.to[1] - a.from[1]) * e;
-        this.k = a.from[2] + (a.to[2] - a.from[2]) * e;
-        if (p >= 1) this.viewAnim = null; else again = true;
+      if (this.viewTo || this.glide) {
+        if (this.stepView(dt)) again = true;
         this.dirty = true;
       }
       if (this.dirty) {
@@ -1357,9 +1679,13 @@ export class Renderer {
     // Arrows only where direction means something: from a note to the note it links.
     const arrowLen = 4 + 2 * Math.sqrt(lw);
     const arrows = this.gs.arrows && arrowLen * k >= 3;
-    for (const e of this.edges) {
-      const keep = (1 - DIM_EDGE * e.dim) * Math.min(e.source.aa, e.target.aa), l = e.lit;
-      if (keep < 0.01) continue;
+    // What is on screen, in world units: a line wholly to one side of it need not be drawn.
+    const vx0 = -this.tx / k, vy0 = -this.ty / k, vx1 = (this.w - this.tx) / k, vy1 = (this.h - this.ty) / k;
+    const put = (e: SimEdge, fade: number) => {
+      const s = e.source, t = e.target;
+      if ((s.x! < vx0 && t.x! < vx0) || (s.x! > vx1 && t.x! > vx1) || (s.y! < vy0 && t.y! < vy0) || (s.y! > vy1 && t.y! > vy1)) return;
+      const keep = (1 - DIM_EDGE * e.dim) * Math.min(s.aa, t.aa) * fade, l = e.lit;
+      if (keep < 0.01) return;
       let key: string, color: string, width: number, alpha: number, dash: number[] = [];
       if (e.e.type === 'member') {
         key = 'm' + e.e.facet; color = this.host.facetColor(e.e.facet!);
@@ -1372,7 +1698,7 @@ export class Renderer {
         width = 1.8 + 0.6 * l; alpha = (0.55 + 0.35 * l) * keep;
       } else {
         const kind = e.e.kind || 'body';
-        key = 'l' + kind; color = kind === 'property' ? th.accent : th.muted;
+        key = 'l' + kind; color = kind === 'property' ? th.link : th.muted;
         dash = kind === 'heading' ? [6 * px, 3 * px] : kind === 'block' ? [1.5 * px, 3 * px] : kind === 'embed' ? [10 * px, 3 * px, 2 * px, 3 * px] : [];
         width = 1 + 0.8 * l; alpha = (0.3 + 0.65 * l) * keep;
       }
@@ -1381,17 +1707,41 @@ export class Renderer {
       let b = batches.get(key);
       if (!b) { b = { color, width: width * lw * px, dash, alpha, segs: [], arrows: [] }; batches.set(key, b); }
       b.segs.push(e);
-      if (arrows && e.source.g.type === 'note' && e.target.g.type === 'note') b.arrows.push(e);
+      if (arrows && !e.born && s.g.type === 'note' && t.g.type === 'note') b.arrows.push(e);
+    };
+    for (const e of this.edges) put(e, 1);
+    // Edges that were just removed, drawing back into what they joined, wherever their ends are by now.
+    const leaving = new Map<SimEdge, number>();
+    if (this.edgeGhosts.length) {
+      this.edgeGhosts = this.edgeGhosts.filter(g => now - g.t0 < EDGE_OUT_MS);
+      for (const g of this.edgeGhosts) {
+        g.e.source = this.byId.get(g.e.source.id) || g.e.source;
+        g.e.target = this.byId.get(g.e.target.id) || g.e.target;
+        const p = (now - g.t0) / EDGE_OUT_MS;
+        leaving.set(g.e, p * p);
+        put(g.e, 1 - p);
+      }
+      if (this.edgeGhosts.length) busy = true;
     }
-    ctx.lineCap = 'round';
+    // One stroke per line, with flat ends. All of a style in one path looks the
+    // same but is several times slower to paint once there are a few hundred.
+    ctx.lineCap = 'butt';
     for (const b of batches.values()) {
       ctx.strokeStyle = b.color;
       ctx.globalAlpha = b.alpha;
       ctx.lineWidth = b.width;
       ctx.setLineDash(b.dash);
-      ctx.beginPath();
-      for (const e of b.segs) { ctx.moveTo(e.source.x!, e.source.y!); ctx.lineTo(e.target.x!, e.target.y!); }
-      ctx.stroke();
+      for (const e of b.segs) {
+        let sx = e.source.x!, sy = e.source.y!, tx = e.target.x!, ty = e.target.y!;
+        if (e.born) {
+          // Still drawing itself in, from the note outwards.
+          const p = clamp01((now - e.born) / EDGE_IN_MS), q = 1 - Math.pow(1 - p, 3);
+          if (p >= 1) e.born = 0; else { busy = true; tx = sx + (tx - sx) * q; ty = sy + (ty - sy) * q; }
+        }
+        const out = leaving.get(e);
+        if (out) { sx += (tx - sx) * out; sy += (ty - sy) * out; }
+        ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(tx, ty); ctx.stroke();
+      }
       if (b.arrows.length) {
         ctx.fillStyle = b.color;
         ctx.beginPath();
@@ -1408,6 +1758,10 @@ export class Renderer {
     /* ---- what the drop would connect, drawn before it happens ---- */
     if (this.dragging && this.dropTarget && this.verdict?.ok) {
       if (this.drawDropPreview(this.dragging, this.dropTarget, px, now)) busy = true;
+    } else if (this.tether) {
+      const a = this.byId.get(this.tether.a), b = this.byId.get(this.tether.b);
+      // Still on its way through the vault: the same dashes, now held in place.
+      if (a && b && a.x !== undefined && b.x !== undefined) this.drawDropPreview(a, b, px, now);
     }
 
     /* ---- nodes that just left, shrinking away ---- */
@@ -1417,6 +1771,10 @@ export class Renderer {
         const p = (now - gh.t0) / GHOST_MS;
         ctx.globalAlpha = (1 - p) * 0.8;
         const r = gh.n.r * (1 - p * p);
+        const into = gh.into ? this.byId.get(gh.into) : undefined;
+        if (into && into.x !== undefined && into.y !== undefined) {
+          gh.n.x! += (into.x - gh.n.x!) * p * p; gh.n.y! += (into.y - gh.n.y!) * p * p;
+        }
         if (gh.n.g.type === 'note') this.drawNote(gh.n, px, r); else this.drawHub(gh.n, px, r);
       }
       ctx.globalAlpha = 1;
@@ -1467,7 +1825,9 @@ export class Renderer {
         ctx.strokeStyle = rp.color;
         ctx.globalAlpha = 0.55 * (1 - p);
         ctx.lineWidth = (2.5 - 1.5 * p) * px;
-        ctx.beginPath(); ctx.arc(rp.x, rp.y, rp.r + (8 + 46 * e) * px, 0, TAU); ctx.stroke();
+        // It spreads from the node wherever that is now, not from where it was.
+        const n = this.byId.get(rp.n.id) || rp.n;
+        ctx.beginPath(); ctx.arc(n.x!, n.y!, n.r + (8 + 46 * e) * px, 0, TAU); ctx.stroke();
       }
       ctx.globalAlpha = 1;
       if (this.ripples.length) busy = true;
@@ -1475,7 +1835,7 @@ export class Renderer {
 
     /* ---- labels, in screen space so they stay one size ---- */
     ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.drawLabels(hl);
+    if (this.drawLabels(hl)) busy = true;
 
     if (this.dragging && this.verdict && this.drawBadge(this.verdict, now)) busy = true;
     return busy;
@@ -1586,12 +1946,16 @@ export class Renderer {
       ctx.beginPath(); ctx.arc(x, y, r + 3 * px, 0, TAU); ctx.stroke();
     }
     // The count, inside the hub when there is room.
-    if (n.g.type === 'hub' && r * this.k >= 12) {
-      ctx.fillStyle = color;
-      ctx.font = `600 ${Math.min(r * 0.8, 14 / this.k)}px ${this.theme.font}`;
+    // In the text colour: the hub's own colour on its own tint is too faint to read.
+    const room = clamp01((r * this.k - 7.5) / 2);
+    if (n.g.type === 'hub' && room > 0) {
+      ctx.fillStyle = this.theme.text;
+      ctx.globalAlpha = ga * room;
+      ctx.font = `600 ${Math.max(9 / this.k, Math.min(r * 0.8, 14 / this.k))}px ${this.theme.font}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.fillText(String(n.g.count), x, y);
+      ctx.globalAlpha = ga;
     }
   }
 
@@ -1601,11 +1965,26 @@ export class Renderer {
    * one already drawn. Dense areas stay readable instead of turning into ink.
    * Hub names sit on a plate, so they read over the lines that run into them.
    */
-  private drawLabels(hl: Set<string> | null): void {
-    const th = this.theme, k = this.k;
+  private drawLabels(hl: Set<string> | null): boolean {
+    const th = this.theme, k = this.k, ctx = this.ctx;
     const center = this.centerId();
-    type Item = { n: SimNode; text: string; font: string; color: string; rank: number; alpha: number; plate: boolean };
+    type Item = { n: SimNode; text: string; font: string; color: string; rank: number; alpha: number; plate: boolean; x: number; y: number; r: number };
     const items: Item[] = [];
+    // Visible nodes are obstacles too: a name written across another hub reads
+    // as that hub's, and one written across a note hides it.
+    const discs = new BoxIndex();
+    const place = (n: SimNode): { x: number; y: number; r: number } | null => {
+      if (n.x === undefined || n.y === undefined) return null;
+      const x = n.x * k + this.tx, y = n.y * k + this.ty;
+      if (x < -200 || x > this.w + 200 || y < -60 || y > this.h + 60) { n.la = 0; return null; }
+      const r = n.r * n.grow * k;
+      if (n.dim < 0.9 && n.aa > 0.1) {
+        // The square inside the disc for a note: a name may brush past its edge.
+        const e = n.g.type === 'note' ? r * 0.8 : r + 1;
+        discs.add([x - e, y - e, x + e, y + e], n.id);
+      }
+      return { x, y, r };
+    };
     // Text fade threshold: each step right shows names from further out.
     const reach = Math.pow(2, this.gs.textFade * 0.6);
     const kr = k * reach;
@@ -1615,82 +1994,105 @@ export class Renderer {
     let hubsSeen = 0;
     const hubs = this.nodes.filter(n => n.g.type !== 'note').sort((a, b) => b.g.count - a.g.count);
     for (const n of hubs) {
+      const at = place(n);
       const inHl = !!hl && hl.has(n.id);
-      if (!inHl && hubsSeen++ >= hubCap) continue;
+      if (!inHl && hubsSeen++ >= hubCap) { n.la = 0; continue; }
       const alpha = (1 - n.dim) * n.aa;
-      if (alpha < 0.03) continue;
+      if (!at || alpha < 0.03) continue;
       const text = n.g.type === 'subhub' ? n.g.label + ' · ' + folderLabel(n.g.subFolder || '') : n.g.label;
       const isHub = n.g.type === 'hub';
       items.push({ n, text, font: `${isHub ? 600 : 500} ${isHub ? 12 : 11}px ${th.font}`, color: isHub ? th.text : th.muted,
-        rank: n.id === center ? 0 : isHub ? 2 : 3, alpha, plate: isHub });
+        rank: n.id === center ? 0 : isHub ? 2 : 3, alpha, plate: isHub, ...at });
     }
     for (const n of this.nodes) {
       if (n.g.type !== 'note') continue;
+      const at = place(n);
       const special = this.hovered === n || this.focusId === n.id || this.dragging === n || (!!this.matches && this.matches.has(n.id));
       const alpha = (special ? 1 : Math.max(n.lit, noteFade * (1 - n.dim))) * n.aa;
-      if (alpha < 0.03) continue;
+      if (!at || alpha < 0.03) { n.la = 0; continue; }
       items.push({ n, text: n.g.label, font: `${special ? 600 : 400} 11px ${th.font}`, color: special ? th.text : th.muted,
-        rank: n.id === center || this.dragging === n ? 0 : special ? 1 : 4, alpha, plate: special });
+        rank: n === this.hovered || n.id === center || this.dragging === n ? 0 : special ? 1 : 4, alpha, plate: special, ...at });
     }
-    // Labels on their way out give way to the ones coming in.
-    const order = (it: Item) => it.rank + (it.alpha < 0.35 ? 10 : 0);
+    // Labels on their way out give way to the ones coming in; one already written keeps its place over a newcomer.
+    const order = (it: Item) => it.rank + (it.alpha < 0.35 ? 10 : 0) - (it.n.la > 0.5 ? 0.5 : 0);
     items.sort((a, b) => order(a) - order(b));
 
-    const ctx = this.ctx;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.lineJoin = 'round';
-    const placed: [number, number, number, number][] = [];
-    // Visible hubs are obstacles too: a name written across another hub reads as that hub's.
-    const discs: { n: SimNode; x: number; y: number; r: number }[] = [];
-    for (const n of this.nodes) {
-      if (n.g.type === 'note' || n.x === undefined || n.y === undefined || n.dim > 0.9 || n.aa < 0.1) continue;
-      const x = n.x * k + this.tx, y = n.y * k + this.ty;
-      if (x > -60 && x < this.w + 60 && y > -60 && y < this.h + 60) discs.push({ n, x, y, r: n.r * n.grow * k + 2 });
-    }
-    const hitsLabel = (b: number[]) => placed.some(p => b[0] < p[2] && b[2] > p[0] && b[1] < p[3] && b[3] > p[1]);
-    const hitsHub = (b: number[], own: SimNode) => discs.some(d => {
-      if (d.n === own) return false;
-      const cx = Math.max(b[0], Math.min(d.x, b[2])), cy = Math.max(b[1], Math.min(d.y, b[3]));
-      return (cx - d.x) * (cx - d.x) + (cy - d.y) * (cy - d.y) < d.r * d.r;
-    });
-    let drawn = 0;
+    const placed = new BoxIndex();
+    const moving = this.motion();
+    const a = moving ? 1 - Math.exp(-this.frameDt / LABEL_MS) : 1;
+    let busy = false, drawn = 0;
     for (const it of items) {
       if (drawn > 500) break;
       const n = it.n;
-      const sx = n.x! * k + this.tx;
-      const below = (n.y! + n.r * n.grow) * k + this.ty + 4, above = (n.y! - n.r * n.grow) * k + this.ty - 17;
-      if (sx < -200 || sx > this.w + 200 || below < -40 || below > this.h + 40) continue;
       const s = it.text.length > 40 ? it.text.slice(0, 38) + '…' : it.text;
       ctx.font = it.font;
-      const w = ctx.measureText(s).width, h = 13;
-      const boxAt = (y: number): [number, number, number, number] => [sx - w / 2 - 4, y - 2, sx + w / 2 + 4, y + h + 1];
-      // Below the node by default; above it when below would sit on another hub or label.
-      let sy = below, box = boxAt(below);
-      if (it.rank > 0 && (hitsLabel(box) || hitsHub(box, n))) {
-        const up = boxAt(above);
-        if (!hitsLabel(up) && !hitsHub(up, n)) { sy = above; box = up; }
+      const w = this.widthOf(s, it.font), h = 13;
+      // The middle of the text and its top, on each side of the node.
+      const spot = (side: number): [number, number] => side === 0 ? [it.x, it.y + it.r + 4] : side === 1 ? [it.x, it.y - it.r - 17]
+        : [it.x + (side === 2 ? 1 : -1) * (it.r + 6 + w / 2), it.y - 7];
+      const boxAt = (side: number): Box => { const [x, y] = spot(side); return [x - w / 2 - 4, y - 2, x + w / 2 + 4, y + h + 1]; };
+      // A name cut off by the edge of the pane is no use, unless its node is out there as well.
+      const out = it.x < 0 || it.x > this.w;
+      const inside = (b: Box) => out || (b[0] >= -2 && b[2] <= this.w + 2);
+      const free = (side: number) => { const b = boxAt(side); return inside(b) && !placed.hits(b) && !discs.hits(b, n.id); };
+      // Where it was written last, if it still fits there, so names do not hop about while the graph moves.
+      let side = -1;
+      if (it.rank === 0) {
+        // Pointed at or in focus: always written, whatever it covers.
+        if (n.la > 0.2 && inside(boxAt(n.side))) side = n.side;
+        for (let i = 0; i < SIDES && side < 0; i++) if (inside(boxAt(i))) side = i;
+        if (side < 0) side = 0;
+      } else {
+        if (n.la > 0.2 && free(n.side)) side = n.side;
+        for (let i = 0; i < SIDES && side < 0; i++) if (free(i)) side = i;
         // A note name that fits nowhere is left out; a hub keeps its place unless a label is already there.
-        else if (n.g.type === 'note' || hitsLabel(box)) continue;
+        if (side < 0 && n.g.type !== 'note' && !placed.hits(boxAt(0))) side = 0;
       }
-      placed.push(box);
+      if (side >= 0) placed.add(boxAt(side));
+      // Changing sides, it fades out where it was before it fades in where it goes.
+      const stay = side >= 0 && (side === n.side || n.la < 0.12 || !moving || it.rank === 0);
+      if (stay) n.side = side;
+      const to = stay ? 1 : 0;
+      n.la += (to - n.la) * (it.rank === 0 ? 1 : a);
+      if (Math.abs(to - n.la) < 0.02) n.la = to; else busy = true;
+      if (side >= 0 && !stay) busy = true;
+      const alpha = it.alpha * n.la;
+      if (alpha < 0.03) continue;
+      const [sx, sy] = spot(n.side);
       if (it.plate) {
-        ctx.globalAlpha = 0.86 * it.alpha;
+        const b = boxAt(n.side);
+        ctx.globalAlpha = 0.86 * alpha;
         ctx.fillStyle = th.bg;
-        this.roundRect(box[0], box[1], box[2] - box[0], box[3] - box[1], 4);
+        this.roundRect(b[0], b[1], b[2] - b[0], b[3] - b[1], 4);
         ctx.fill();
       } else {
         ctx.strokeStyle = th.bg;
         ctx.lineWidth = 3;
-        ctx.globalAlpha = 0.9 * it.alpha;
+        ctx.globalAlpha = 0.9 * alpha;
         ctx.strokeText(s, sx, sy);
       }
-      ctx.globalAlpha = it.alpha;
+      ctx.globalAlpha = alpha;
       ctx.fillStyle = it.color;
       ctx.fillText(s, sx, sy);
       drawn++;
     }
     ctx.globalAlpha = 1;
+    return busy;
+  }
+
+  /** Text widths do not change from frame to frame, and measuring is not free. */
+  private widthOf(text: string, font: string): number {
+    const key = font + '\n' + text;
+    let w = this.textWidths.get(key);
+    if (w === undefined) {
+      if (this.textWidths.size > 6000) this.textWidths.clear();
+      w = this.ctx.measureText(text).width;
+      this.textWidths.set(key, w);
+    }
+    return w;
   }
 
   private roundRect(x: number, y: number, w: number, h: number, r: number): void {
@@ -1729,7 +2131,7 @@ export class Renderer {
   }
 
   /** Redraw after a theme change. */
-  refresh(): void { this.dirty = true; this.loop(); }
+  refresh(): void { this.textWidths.clear(); this.dirty = true; this.loop(); }
 
   /** For tests: where a node is on screen. */
   screenOf(id: string): { x: number; y: number } | null {

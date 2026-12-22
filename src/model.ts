@@ -405,8 +405,9 @@ export function validFileName(name: string): boolean {
 
 /** Twelve hues that stay apart on both light and dark themes. */
 export const PALETTE = [
-  '#e0675b', '#3f9ad6', '#e6a23c', '#4fae7b', '#9b6ad6', '#d65c9b',
-  '#34a7a4', '#c98a4b', '#6a7fd6', '#8dae3f', '#d6735c', '#5c8fae',
+  '#e0675b', '#3f9ad6', '#e6a23c', '#4fae7b', '#8dae3f', '#d65c9b',
+  // The purple comes late: tag hubs are purple, and most graphs need fewer colours than this.
+  '#34a7a4', '#c98a4b', '#6a7fd6', '#9b6ad6', '#d6735c', '#5c8fae',
 ];
 
 export function paletteColor(i: number): string {
