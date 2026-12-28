@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.1
+
+- The support link now opens a page that works. Nothing else changed.
+
 ## 1.11.0
 
 - **Large graphs move smoothly.** With a few hundred notes or more the graph stuttered whenever it moved, mostly because of how its lines were painted. On the test computer 500 notes went from about 12 to 60 frames a second, and 2,000 notes from about 3 to 24. A graph behind another tab no longer uses the processor at all.
