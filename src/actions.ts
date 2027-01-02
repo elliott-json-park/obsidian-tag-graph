@@ -262,7 +262,7 @@ export class Actions {
 
   /** Whether the given property of `file` already links to `target`. */
   isLinked(file: TFile, target: TFile, property: string): boolean {
-    const fm = this.app.metadataCache.getFileCache(file)?.frontmatter as FM | undefined;
+    const fm: FM | undefined = this.app.metadataCache.getFileCache(file)?.frontmatter;
     if (!fm) return false;
     const raw = fm[frontmatterKey(fm, property)];
     const list = Array.isArray(raw) ? raw : raw === undefined || raw === null ? [] : [raw];

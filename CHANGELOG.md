@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.3
+
+- A small code cleanup that clears the last warning in the directory review. Nothing changes in how the plugin works.
+
 ## 1.11.2
 
 - **The window after an update now has a coffee button.** It asks for a GitHub star or a coffee, and appears once per new version instead of only once. It still never appears on a fresh install or at start-up, and its buttons open a page only when you press them.
