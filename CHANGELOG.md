@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.2
+
+- **The window after an update now has a coffee button.** It asks for a GitHub star or a coffee, and appears once per new version instead of only once. It still never appears on a fresh install or at start-up, and its buttons open a page only when you press them.
+
 ## 1.11.1
 
 - The support link now opens a page that works. Nothing else changed.

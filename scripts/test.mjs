@@ -21,7 +21,7 @@ const obsidianStub = {
   name: 'obsidian-stub',
   setup(b) {
     b.onResolve({ filter: /^obsidian$/ }, () => ({ path: 'obsidian', namespace: 'stub' }));
-    b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export const getLanguage = () => globalThis.obsidianLanguage || "en";' }));
+    b.onLoad({ filter: /.*/, namespace: 'stub' }, () => ({ contents: 'export const getLanguage = () => globalThis.obsidianLanguage || "en"; export class Modal {}; export const setIcon = () => {};' }));
   },
 };
 
@@ -42,6 +42,7 @@ const I = await load('src/insights.ts');
 const T = await load('src/tidy.ts');
 const L = await load('src/i18n.ts');
 const V = await load('src/motion.ts');
+const STAR = await load('src/star.ts');
 
 /* ---------------------------------------------------------------- fixtures */
 
@@ -521,6 +522,18 @@ test('BoxIndex: finds overlaps across cells, touching is not overlapping, and an
   assert.equal(ix.hits([-200, 0, -110, 12]), true);
   assert.equal(ix.hits([100, 20, 200, 60], 'a'), false);
   assert.equal(ix.hits([500, 500, 510, 510]), false);
+});
+
+test('the star and coffee window comes once per new version', () => {
+  const first = STAR.starOnLoad(undefined, false, '1.0.0');
+  assert.ok(!first.pending, 'a fresh install is never asked');
+  const next = STAR.starOnLoad(first, true, '1.1.0');
+  assert.equal(next.pending, true);
+  const shown = { ...next, pending: false, asked: true };
+  assert.ok(!STAR.starOnLoad(shown, true, '1.1.0').pending, 'once per version');
+  assert.equal(STAR.starOnLoad(shown, true, '1.2.0').pending, true, 'again after the next update');
+  assert.equal(STAR.starOnLoad({ seen: '1.0.0', asked: true, round: 2, starred: true }, true, '1.1.0').pending, true, 'people who saw the old window too');
+  assert.equal(STAR.starChanged(shown, { ...shown, starred: true }), true);
 });
 
 rmSync(dir, { recursive: true, force: true });
